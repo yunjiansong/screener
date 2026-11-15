@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { DiagnosisResult, DiagnosisRow, Evaluation, Metric, Peers, Profile, Year, engineShort, pct } from "./api";
+import { DiagnosisResult, DiagnosisRow, Evaluation, Metric, Peers, Profile, Year, engineShort, pct, money } from "./api";
 import { latestRevGrowth } from "./Value";
 
 // Why is it cheap? The standard checklist of reasons a stock trades low, each tested against the
@@ -275,7 +275,7 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
       level: !ratios.length ? (small ? "medium" : "unknown") : cool && small ? "high" : cool || small ? "medium" : "low",
       evidence: [
         ratios.length ? `近 30 天关注度是此前的 ${ratios.map((r) => `×${r.toFixed(2)}`).join(" / ")}（${ser.map((s) => (s.key === "volume" ? "成交量" : "维基")).join(" / ")}）` : "",
-        v && `市值 ${v.marketCapUsd >= 1e9 ? `$${(v.marketCapUsd / 1e9).toFixed(1)}B` : `$${(v.marketCapUsd / 1e6).toFixed(0)}M`}${small ? "，小盘股覆盖少" : ""}`,
+        v && `市值 ${money(v.marketCapUsd)}${small ? "，小盘股覆盖少" : ""}`,
       ],
     });
   }

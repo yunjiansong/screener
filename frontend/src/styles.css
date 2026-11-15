@@ -281,7 +281,7 @@ textarea::placeholder, input::placeholder { color: var(--ink-7); }
 .crow .th { color: var(--ink-6); }
 
 .fin { overflow-x: auto; }
-.fin .inner { min-width: 860px; }
+.fin .inner { min-width: 1220px; }
 .frow { display: grid; grid-template-columns: 110px repeat(9, minmax(0, 1fr)); gap: 12px; padding: 9px 20px; font-size: 13px; border-bottom: 1px solid var(--line-faint); }
 .frow > span { text-align: right; color: var(--ink-3); }
 .frow > span:first-child { text-align: left; }
@@ -332,7 +332,7 @@ textarea::placeholder, input::placeholder { color: var(--ink-7); }
 .rev-head .seg { margin-left: auto; }
 .rev-head .seg button { height: 26px; font-size: 12px; }
 .rev-rows { display: flex; flex-direction: column; }
-.rev-row { display: grid; grid-template-columns: minmax(140px, 1.3fr) minmax(80px, 2fr) 84px 56px; gap: 12px; align-items: center; padding: 7px 0; border-top: 1px solid var(--line-faint); font-size: 13px; }
+.rev-row { display: grid; grid-template-columns: minmax(140px, 1.3fr) minmax(80px, 2fr) 130px 56px; gap: 12px; align-items: center; padding: 7px 0; border-top: 1px solid var(--line-faint); font-size: 13px; }
 .rev-row:first-child { border-top: none; }
 .rname { display: flex; flex-direction: column; min-width: 0; color: var(--ink-2); }
 .rname small { font-size: 11px; color: var(--ink-6); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

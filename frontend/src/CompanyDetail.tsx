@@ -248,7 +248,7 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
                           </AIBrief>
                         </Fold>
                         <Fold id="ov" title="公司概况" {...fold("ov")} summary={firstSentence(prof.profile?.summary) || (prof.profile ? "没有找到业务简介" : "加载中…")} tag="">
-                          <CompanyProfile profile={prof.profile} error={prof.error} defaultOpen />
+                          <CompanyProfile fx={prof.profile?.revenue?.currency === e.currency ? e.fx : undefined} profile={prof.profile} error={prof.error} defaultOpen />
                         </Fold>
                       </div>
                     </div>
@@ -373,7 +373,7 @@ function Header({ e, judgement }: { e: Evaluation; judgement: Judgement | null }
         </div>
         <div className="meta">
           {[e.sector, e.industry].filter(Boolean).join(" / ") || "行业未知"} · 报告币种 {e.currency}
-          {e.fx ? `，估值统一换算为 USD（1 USD = ${e.fx.toFixed(2)} ${e.currency}，筛选时的最新汇率；历史 P/FCF 按当期汇率；年度财务保留原币）` : ""} · {e.taxonomy === "ifrs-full" ? "IFRS" : "US GAAP"} · 财务数据{" "}
+          {e.fx ? `，估值统一换算为 USD（1 USD = ${e.fx.toFixed(2)} ${e.currency}，筛选时的最新汇率；历史 P/FCF 按当期汇率；财务金额按各项标注币种）` : ""} · {e.taxonomy === "ifrs-full" ? "IFRS" : "US GAAP"} · 财务数据{" "}
           {e.ttm?.length ? `截至 ${e.ttm[e.ttm.length - 1].end}（季报）` : `截至 ${e.years[e.years.length - 1]?.end}（年报）`} ·{" "}
           <a href={`https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=${e.cik}&type=10-K`} target="_blank" rel="noreferrer">
             SEC 申报
@@ -530,7 +530,7 @@ function Financials({ e, onRefreshed }: { e: Evaluation; onRefreshed: () => Prom
   const latestTTM = e.ttm?.length ? e.ttm[e.ttm.length - 1] : null;
   const fys = [...e.years].reverse();
   const ys = [...(latestTTM ? [latestTTM] : []), ...(all ? fys : fys.slice(0, 6))];
-  const m = (v?: number) => money(v, e.currency);
+  const m = (v?: number) => money(v, e.currency, e.fx);
   const ratio = (a?: number, b?: number) => (a == null || b == null || b <= 0 ? "—" : pct(a / b, 1));
   const latestWeak = (e.valuation?.latestFcfVsAvg ?? 1) < 0.7;
   // Lenders and marketplaces with credit books push loan/deposit flows through operating cash flow.
@@ -539,7 +539,7 @@ function Financials({ e, onRefreshed }: { e: Evaluation; onRefreshed: () => Prom
     <div className="card" id="fin">
       <div className="card-head">
         <strong>年度财务</strong>
-        <span>原币 {e.currency} · 来自 SEC XBRL{latestTTM ? " · TTM = 截至最新季报的滚动 12 个月；利润率黄标 = 低于 5 年中位" : " · 无季报，仅年报"}{ys.some((y) => y.capexImputed) ? " · 「估」= 未标注资本开支，按历史资本开支/收入估算" : ""}</span>
+        <span>原币 {e.currency}{e.currency !== "USD" && e.currency !== "CNY" && e.currency !== "RMB" && e.fx && e.fx > 0 ? ` · 金额按筛选时汇率 1 美元 = ${e.fx} ${e.currency} 折算，非历史汇率` : ""} · 来自 SEC XBRL{latestTTM ? " · TTM = 截至最新季报的滚动 12 个月；利润率黄标 = 低于 5 年中位" : " · 无季报，仅年报"}{ys.some((y) => y.capexImputed) ? " · 「估」= 未标注资本开支，按历史资本开支/收入估算" : ""}</span>
       </div>
       <div className="fin">
         <div className="inner">

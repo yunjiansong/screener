@@ -1,4 +1,4 @@
-import { Analysis, AttentionSeries, Metric, Profile, pct } from "./api";
+import { Analysis, AttentionSeries, Metric, Profile, pct, compact } from "./api";
 import { LineChart } from "./LineChart";
 
 const fmt = (m: Pick<Metric, "format">, v: number | null | undefined) => {
@@ -90,7 +90,6 @@ export function ProMetrics({ a }: { a?: Analysis }) {
   );
 }
 
-const compact = (v: number) => (v >= 1e9 ? `${(v / 1e9).toFixed(1)}B` : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e4 ? `${(v / 1e3).toFixed(0)}K` : v.toFixed(0));
 
 export function heat(r: number | null) {
   if (r == null) return { label: "历史不足", cls: "" };

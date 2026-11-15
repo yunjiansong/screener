@@ -19,6 +19,8 @@ import {
   engineOrder,
   engineShort,
   pct,
+  money,
+  compact,
   stanceLabel,
   times,
   triggerLabel,
@@ -30,8 +32,6 @@ import { causeLevelText, rankedCauses } from "./Causes";
 
 type AI = ReturnType<typeof useDiagnoses>;
 
-const usd2 = (v?: number | null) =>
-  v == null ? "—" : Math.abs(v) >= 1e9 ? `$${(v / 1e9).toFixed(2)}B` : Math.abs(v) >= 1e6 ? `$${(v / 1e6).toFixed(0)}M` : v === 0 ? "0" : `$${v.toFixed(0)}`;
 
 // ---------- the latest AI picture of a company ----------
 
@@ -95,8 +95,8 @@ export function Kpis({ e, sc, onRefreshed }: { e: Evaluation; sc: Scenarios | nu
   const est = sc?.imputed ?? false;
   const capped = v.target != null && v.median != null && v.target < v.median - 0.05;
   const g = (x?: number | null, d = 1) => (x == null ? "—" : `${x >= 0 ? "+" : ""}${pct(x, d)}`);
-  const local = (x?: number) => (x == null || !e.fx ? usd2(x) : usd2(x / e.fx));
-  const fxTip = e.fx ? `原币 ${e.currency}，按 1 USD = ${e.fx.toFixed(2)} ${e.currency}（筛选时的最新汇率）换算` : "";
+  const local = (x?: number) => money(x, e.currency, e.fx);
+  const fxTip = e.fx && e.currency !== "CNY" && e.currency !== "RMB" ? `原币 ${e.currency}，按 1 USD = ${e.fx.toFixed(2)} ${e.currency}（筛选时的最新汇率）换算` : "";
   const netCash = (last?.cash ?? 0) - (last?.debt ?? 0);
   return (
     <div className="card kpis">
@@ -115,7 +115,7 @@ export function Kpis({ e, sc, onRefreshed }: { e: Evaluation; sc: Scenarios | nu
         <b className={dcf && dcf.impliedGrowth < 0 ? "neg" : ""}>{dcf ? `${g(dcf.impliedGrowth)} / 年` : "—"}</b>
         <small title={dcf ? `价格隐含的 FCF 增速：持续 ${dcf.years} 年，折现率 ${pct(dcf.discount)}，之后永续 ${pct(dcf.terminal)}。用 EV（市值 + 有息负债 − 现金）反推，净现金不算进经营业务的价格。过去 5 年实际 FCF ${g(dcf.histFcf)} / 年` : ""}>
           {dcf
-            ? `EV ${usd2(dcf.evUsd)}${netCash > 0 ? "（市值 − 净现金）" : netCash < 0 ? "（市值 + 净负债）" : ""}${dcf.byMarketCap != null ? ` · 按市值 ${g(dcf.byMarketCap)}` : ""} · 过去 5 年实际 ${g(dcf.histFcf)}`
+            ? `EV ${money(dcf.evUsd)}${netCash > 0 ? "（市值 − 净现金）" : netCash < 0 ? "（市值 + 净负债）" : ""}${dcf.byMarketCap != null ? ` · 按市值 ${g(dcf.byMarketCap)}` : ""} · 过去 5 年实际 ${g(dcf.histFcf)}`
             : "数据不足，无法计算"}
         </small>
       </div>
@@ -132,9 +132,9 @@ export function Kpis({ e, sc, onRefreshed }: { e: Evaluation; sc: Scenarios | nu
         <small>回到 {times(v.target)}{capped ? `（非历史中位 ${v.median!.toFixed(0)}x）` : "（历史中位）"} · 凸性 {times(v.convexity)}</small>
       </div>
       <div className="kpi">
-        <span>市值 · 资产负债（USD）</span>
-        <b>{usd2(v.marketCapUsd)}{v.marketCapEstimated && <em title="按股价 × 股数估算">估</em>}</b>
-        <small title={fxTip}>现金+短投 {local(last?.cash)} · 有息负债 {local(last?.debt)}{e.fx ? ` · 按 ${e.fx.toFixed(2)} ${e.currency} 换算` : ""}</small>
+        <span>市值 · 资产负债</span>
+        <b>{money(v.marketCapUsd)}{v.marketCapEstimated && <em title="按股价 × 股数估算">估</em>}</b>
+        <small title={fxTip}>现金+短投 {local(last?.cash)} · 有息负债 {local(last?.debt)}</small>
       </div>
     </div>
   );
@@ -180,7 +180,7 @@ export function PeerCompare({ ticker, d }: { ticker: string; d: Peers | null }) 
   if (!d || !d.available || !d.self || !d.median) return null;
   const leader = d.leaders?.[0];
   const selfTop = d.selfRank === 1;
-  const others = (d.leaders ?? []).slice(1).map((p) => `${p.ticker} ${usd2(p.marketCap)}`).join("、");
+  const others = (d.leaders ?? []).slice(1).map((p) => `${p.ticker} ${money(p.marketCap)}`).join("、");
   const gaps = topGaps(d);
   const cell = (row: PeerRow["metrics"] | undefined, c: (typeof peerCols)[number], self = false) => {
     const v = row?.[c.k];
@@ -216,7 +216,7 @@ export function PeerCompare({ ticker, d }: { ticker: string; d: Peers | null }) 
           </tr>
           {leader && (
             <tr>
-              <th title={`${selfTop ? "本公司是同行中市值最大的；这里是第二大。" : ""}市值最大的同行：${leader.name}（${usd2(leader.marketCap)}）${others ? `；其后：${others}` : ""}`}>
+              <th title={`${selfTop ? "本公司是同行中市值最大的；这里是第二大。" : ""}市值最大的同行：${leader.name}（${money(leader.marketCap)}）${others ? `；其后：${others}` : ""}`}>
                 <a href={`#/c/${leader.ticker}`}>{leader.ticker}</a> <small>{selfTop ? "第二大" : "头部"}</small>
               </th>
               {peerCols.map((c) => cell(leader.metrics, c))}
@@ -298,7 +298,7 @@ export function JudgementPoints({ e, ai, causes, sc, iv, onAllCauses }: {
   if (dcf && dcf.histFcf != null && dcf.impliedGrowth < dcf.histFcf - 0.03)
     support.push({ text: `反向 DCF：价格隐含 FCF 每年 ${pct(dcf.impliedGrowth, 1)}、持续 ${dcf.years} 年；过去 5 年实际 ${dcf.histFcf >= 0 ? "+" : ""}${pct(dcf.histFcf, 1)}`, source: "专业指标" });
   if (last?.fcf != null && last.fcf > 0)
-    support.push({ text: `${last.ttm ? "TTM" : "最近财年"} FCF ${usd2(e.fx ? last.fcf / e.fx : last.fcf)}；现金 ${usd2(e.fx && last.cash != null ? last.cash / e.fx : last.cash)}、有息负债 ${usd2(e.fx && last.debt != null ? last.debt / e.fx : last.debt)}`, source: "财报" });
+    support.push({ text: `${last.ttm ? "TTM" : "最近财年"} FCF ${money(last.fcf, e.currency, e.fx)}；现金 ${money(last.cash, e.currency, e.fx)}、有息负债 ${money(last.debt, e.currency, e.fx)}`, source: "财报" });
   (e.hints ?? []).filter((h) => h.kind === "positive").forEach((h) => support.push({ text: h.text, source: "系统" }));
   ai.latest.forEach((d) => d.result.bull?.[0] && support.push({ text: d.result.bull[0], source: `AI · ${engineShort[d.engine]}` }));
 
@@ -520,7 +520,6 @@ function GrokCall({ row }: { row: DiagnosisRow<XPulseResult> }) {
 }
 
 const sentimentLabel = { bullish: "偏多", bearish: "偏空", mixed: "多空分歧", neutral: "中性" } as const;
-const compact = (v: number) => (v >= 1e9 ? `${(v / 1e9).toFixed(1)}B` : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e4 ? `${(v / 1e3).toFixed(0)}K` : v.toFixed(0));
 
 // One line for the folded sentiment card.
 export function sentimentSummary(profile: Profile | null, pic: AIPicture, e: Evaluation) {

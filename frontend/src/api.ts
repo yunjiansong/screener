@@ -282,16 +282,19 @@ export const pct = (v: number | null | undefined, digits = 0) =>
 
 export const times = (v: number | null | undefined) => (v == null ? "—" : `${v.toFixed(1)}x`);
 
-export function money(v: number | null | undefined, currency = "USD") {
-  if (v == null) return "—";
-  if (v === 0) return "0";
-  const sign = v < 0 ? "-" : "";
-  const a = Math.abs(v);
-  const prefix = currency === "USD" ? "$" : "";
-  const suffix = currency === "USD" ? "" : ` ${currency}`;
-  if (a >= 1e12) return `${sign}${prefix}${(a / 1e12).toFixed(2)}T${suffix}`;
-  if (a >= 1e9) return `${sign}${prefix}${(a / 1e9).toFixed(1)}B${suffix}`;
-  return `${sign}${prefix}${(a / 1e6).toFixed(0)}M${suffix}`;
+const chineseNumber = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 2 });
+const currencyNames = new Intl.DisplayNames(["zh-CN"], { type: "currency" });
+
+export const compact = (v: number) => Number.isFinite(v) ? chineseNumber.format(v) : "—";
+
+// fx is reporting-currency units per USD; keep RMB in its original currency.
+export function money(v: number | null | undefined, currency = "USD", fx?: number) {
+  if (v == null || !Number.isFinite(v)) return "—";
+  if (currency !== "USD" && currency !== "CNY" && currency !== "RMB" && fx != null && Number.isFinite(fx) && fx > 0) {
+    return `约${compact(v / fx)}美元`;
+  }
+  const label = currency === "RMB" ? "人民币" : /^[A-Z]{3}$/.test(currency) ? currencyNames.of(currency) : currency;
+  return `${compact(v)}${label || "（币种未知）"}`;
 }
 
 export const hintLabel = { external: "外部因素", internal: "内部恶化", positive: "价值背离" } as const;

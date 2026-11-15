@@ -22,7 +22,7 @@ const loadingText = "正在从 SEC 年报、维基百科获取…（首次查看
 
 // Overview: what the company does (translated business section of the latest annual
 // report, plus a Chinese Wikipedia intro) and where revenue comes from.
-export function CompanyProfile({ profile, error, defaultOpen = false }: { profile: Profile | null; error: string; defaultOpen?: boolean }) {
+export function CompanyProfile({ profile, error, fx, defaultOpen = false }: { profile: Profile | null; error: string; defaultOpen?: boolean; fx?: number }) {
   const [open, setOpen] = useState(defaultOpen);
   const [original, setOriginal] = useState(false);
   const [kind, setKind] = useState(0);
@@ -67,7 +67,7 @@ export function CompanyProfile({ profile, error, defaultOpen = false }: { profil
             <div className="rev">
               <div className="rev-head">
                 <b>收入构成</b>
-                {rv && <span className="muted small">财年截至 {rv.periodEnd} · 总收入 {money(rv.total, rv.currency)} · 来自 XBRL</span>}
+                {rv && <span className="muted small">财年截至 {rv.periodEnd} · 总收入 {money(rv.total, rv.currency, fx)} · 来自 XBRL{rv.currency !== "USD" && rv.currency !== "CNY" && rv.currency !== "RMB" && fx && fx > 0 ? ` · 按筛选时汇率 1 美元 = ${fx} ${rv.currency} 折算` : ""}</span>}
                 {breakdowns.length > 1 && (
                   <div className="seg" role="tablist" aria-label="收入拆分口径">
                     {breakdowns.map((x, i) => (
@@ -82,13 +82,13 @@ export function CompanyProfile({ profile, error, defaultOpen = false }: { profil
                 <>
                   <div className="rev-rows">
                     {b.items.map((s) => (
-                      <div key={s.nameEn} className="rev-row" title={`${s.nameEn}：${money(s.value, rv!.currency)}，占总收入 ${(s.share * 100).toFixed(1)}%`}>
+                      <div key={s.nameEn} className="rev-row" title={`${s.nameEn}：${money(s.value, rv!.currency, fx)}，占总收入 ${(s.share * 100).toFixed(1)}%`}>
                         <span className="rname">
                           {s.name}
                           {s.name !== s.nameEn && <small>{s.nameEn}</small>}
                         </span>
                         <span className="rbar"><i style={{ width: `${Math.min(100, s.share * 100)}%` }} /></span>
-                        <span className="rval">{money(s.value, rv!.currency)}</span>
+                        <span className="rval">{money(s.value, rv!.currency, fx)}</span>
                         <span className="rshare">{(s.share * 100).toFixed(1)}%</span>
                       </div>
                     ))}
