@@ -60,14 +60,39 @@ func (y *Client) DailyChartFresh(ctx context.Context, symbol string, maxAge time
 	return y.chart(ctx, symbol, "6mo", "1d", "yahoo/daily/"+symbol+".json", maxAge)
 }
 
-var newYork, _ = time.LoadLocation("America/New_York")
+// DailyHistory returns ~2 years of daily closes (≈500 sessions), enough for a 200-day or
+// 40-week moving average plus a year of chart. Fetched only on demand (company detail), with
+// its own cache file so the short 6-month DailyChart used by alerts stays small.
+func (y *Client) DailyHistory(ctx context.Context, symbol string) (*Chart, error) {
+	return y.chart(ctx, symbol, "2y", "1d", "yahoo/daily2y/"+symbol+".json", 6*time.Hour)
+}
+
+var (
+	newYork, _ = time.LoadLocation("America/New_York")
+	// Overridable in tests.
+	Query1Base = "https://query1.finance.yahoo.com"
+	Query2Base = "https://query2.finance.yahoo.com"
+)
 
 func (y *Client) chart(ctx context.Context, symbol, rng, interval, key string, maxAge time.Duration) (*Chart, error) {
-	u := fmt.Sprintf("https://query1.finance.yahoo.com/v8/finance/chart/%s?range=%s&interval=%s", url.PathEscape(symbol), rng, interval)
+	u := fmt.Sprintf("%s/v8/finance/chart/%s?range=%s&interval=%s", Query1Base, url.PathEscape(symbol), rng, interval)
 	body, err := y.c.Get(ctx, u, key, maxAge)
 	if err != nil {
 		return nil, err
 	}
+	return parseChart(body, symbol, interval)
+}
+
+// CachedMonthlyChart reads the previously cached monthly chart regardless of age.
+func (y *Client) CachedMonthlyChart(symbol string) (*Chart, error) {
+	body, err := y.c.GetCached("yahoo/chart/" + symbol + ".json")
+	if err != nil {
+		return nil, err
+	}
+	return parseChart(body, symbol, "1mo")
+}
+
+func parseChart(body []byte, symbol, interval string) (*Chart, error) {
 	var r struct {
 		Chart struct {
 			Result []struct {
@@ -117,12 +142,25 @@ func (y *Client) chart(ctx context.Context, symbol, rng, interval, key string, m
 // than price × SEC share count) keeps ADRs correct without knowing the ADS ratio.
 func (y *Client) LatestMarketCap(ctx context.Context, symbol string) (*MarketCap, error) {
 	now := time.Now()
-	u := fmt.Sprintf("https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/%s?type=quarterlyMarketCap&period1=%d&period2=%d",
-		url.PathEscape(symbol), now.AddDate(-2, 0, 0).Unix(), now.Unix())
+	u := fmt.Sprintf("%s/ws/fundamentals-timeseries/v1/finance/timeseries/%s?type=quarterlyMarketCap&period1=%d&period2=%d",
+		Query1Base, url.PathEscape(symbol), now.AddDate(-2, 0, 0).Unix(), now.Unix())
 	body, err := y.c.Get(ctx, u, "yahoo/mcap/"+symbol+".json", 7*24*time.Hour)
 	if err != nil {
 		return nil, err
 	}
+	return parseMarketCap(body, symbol)
+}
+
+// CachedMarketCap reads the previously cached market cap regardless of age.
+func (y *Client) CachedMarketCap(symbol string) (*MarketCap, error) {
+	body, err := y.c.GetCached("yahoo/mcap/" + symbol + ".json")
+	if err != nil {
+		return nil, err
+	}
+	return parseMarketCap(body, symbol)
+}
+
+func parseMarketCap(body []byte, symbol string) (*MarketCap, error) {
 	var r struct {
 		Timeseries struct {
 			Result []struct {
@@ -154,11 +192,24 @@ func (y *Client) LatestMarketCap(ctx context.Context, symbol string) (*MarketCap
 }
 
 func (y *Client) Profile(ctx context.Context, symbol string) (*Profile, error) {
-	u := "https://query2.finance.yahoo.com/v1/finance/search?quotesCount=3&newsCount=0&q=" + url.QueryEscape(symbol)
+	u := Query2Base + "/v1/finance/search?quotesCount=3&newsCount=0&q=" + url.QueryEscape(symbol)
 	body, err := y.c.Get(ctx, u, "yahoo/profile/"+symbol+".json", 30*24*time.Hour)
 	if err != nil {
 		return nil, err
 	}
+	return parseProfile(body, symbol)
+}
+
+// CachedProfile reads the previously cached company profile regardless of age.
+func (y *Client) CachedProfile(symbol string) (*Profile, error) {
+	body, err := y.c.GetCached("yahoo/profile/" + symbol + ".json")
+	if err != nil {
+		return nil, err
+	}
+	return parseProfile(body, symbol)
+}
+
+func parseProfile(body []byte, symbol string) (*Profile, error) {
 	type quote struct {
 		Symbol    string `json:"symbol"`
 		Sector    string `json:"sectorDisp"`
@@ -188,7 +239,7 @@ type QuarterPoint struct {
 
 // Quarterly fetches quarterly fundamentals (Yahoo keeps about the last five quarters).
 // Keys are Yahoo types without the "quarterly" prefix, e.g. "TotalRevenue".
-func (y *Client) Quarterly(ctx context.Context, symbol string, types []string) (map[string][]QuarterPoint, error) {
+func (y *Client) Quarterly(ctx context.Context, symbol string, types []string, maxAge time.Duration) (map[string][]QuarterPoint, error) {
 	now := time.Now()
 	q := make([]string, len(types))
 	for i, t := range types {
@@ -196,7 +247,7 @@ func (y *Client) Quarterly(ctx context.Context, symbol string, types []string) (
 	}
 	u := fmt.Sprintf("https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/%s?type=%s&period1=%d&period2=%d",
 		url.PathEscape(symbol), strings.Join(q, ","), now.AddDate(-2, 0, 0).Unix(), now.Unix())
-	body, err := y.c.Get(ctx, u, "yahoo/quarterly/"+symbol+".json", 3*24*time.Hour)
+	body, err := y.c.Get(ctx, u, "yahoo/quarterly/"+symbol+".json", maxAge)
 	if err != nil {
 		return nil, err
 	}

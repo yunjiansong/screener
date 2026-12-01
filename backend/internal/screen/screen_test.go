@@ -145,7 +145,7 @@ func approx(t *testing.T, name string, got, want float64) {
 func TestEvalFalsify(t *testing.T) {
 	m := map[string]float64{"grossMargin": 0.548, "price": 120}
 	hits := EvalFalsify([]FalsifyRule{{Metric: "grossMargin", Op: "<", Value: 0.55}, {Metric: "price", Op: "<", Value: 100}, {Metric: "fscore", Op: "<", Value: 4}}, m)
-	if len(hits) != 1 || hits[0].Text != "毛利率 54.8%，跌破你设的 55.0%" {
+	if len(hits) != 1 || hits[0].Text != "毛利率 54.8%（跌破阈值 55.0%）" {
 		t.Fatalf("%+v", hits)
 	}
 }
@@ -241,14 +241,14 @@ func TestWeedChecks(t *testing.T) {
 	q, checks := quality(c, config.Default().Quality, time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
 	got := map[string]bool{}
 	for _, ch := range checks {
-		if strings.HasPrefix(ch.Name, "去劣：") {
+		if strings.HasPrefix(ch.Name, "预警：") {
 			if !ch.Pass {
 				t.Errorf("%s failed L1; it should only warn", ch.Name)
 			}
 			got[ch.Name] = ch.Warn
 		}
 	}
-	for _, k := range []string{"去劣：利息覆盖（营业利润 ÷ 利息，近 3 期中位）", "去劣：5 年经营现金流 ÷ 净利润", "去劣：毛利率（5 年中位）"} {
+	for _, k := range []string{"预警：利息保障（近 3 期中位）", "预警：5 年经营现金流 ÷ 净利润", "预警：5 年毛利率中位"} {
 		if !got[k] {
 			t.Errorf("%s: want a warning; got %v", k, got)
 		}

@@ -158,11 +158,11 @@ func (s *Scanner) check(ctx context.Context, set Settings, runID int64, w store.
 	conds := levelConditions(rules, snap)
 	if on(rules.StageDrop) {
 		conds = append(conds, Condition{Key: "stage_drop", Label: "跌出筛选层", Active: e.Stage < w.BaseStage,
-			Text: fmt.Sprintf("加入观察时通过 %d 层，最新筛选只通过 %d 层（卡在：%s）", w.BaseStage, e.Stage, firstFail(e))})
+			Text: fmt.Sprintf("L%d → L%d（卡在 %s）", w.BaseStage, e.Stage, firstFail(e))})
 	}
 	if on(rules.NewQuarter) && snap.Basis != "" {
 		conds = append(conds, Condition{Key: "new_quarter", Label: "新财报", Value: snap.Basis,
-			Text: "财务数据更新为 " + snap.Basis + "，筛选结论可能变化"})
+			Text: "数据更新至 " + snap.Basis})
 	}
 	// Quantified falsification conditions from the judgement, on the live price.
 	if j, _ := s.st.Judgement(w.CIK); j != nil && len(j.FalsifyRules) > 0 {
@@ -175,13 +175,13 @@ func (s *Scanner) check(ctx context.Context, set Settings, runID int64, w store.
 			k := fmt.Sprintf("%s%s%g", fr.Metric, fr.Op, fr.Value)
 			h, hit := hits[k]
 			conds = append(conds, Condition{Key: "falsify:" + k, Label: "证伪条件触发", Active: hit,
-				Text: h.Text + "：重读你的判断，错杀的前提可能已经不成立"})
+				Text: h.Text})
 		}
 	}
 	if on(rules.Review) && snap.ReviewOn != "" {
 		today := time.Now().Format(time.DateOnly)
 		conds = append(conds, Condition{Key: "review", Label: "到期复查", Active: today >= snap.ReviewOn, Value: snap.ReviewOn,
-			Text: "你设的下次复查日期 " + snap.ReviewOn + " 到了：重读你的判断，看证伪条件是否出现"})
+			Text: "已到复查日 " + snap.ReviewOn})
 	}
 	if rules.NewsMove != nil {
 		news, err := profile.NewsOnly(ctx, s.pc, profile.Company{CIK: e.CIK, Ticker: e.Ticker, Name: e.Name})
@@ -278,7 +278,7 @@ func (s *Scanner) SendTest() (string, error) {
 	}
 	set := LoadSettings(raw)
 	d := Digest{At: time.Now(), BaseURL: set.BaseURL, Items: []DigestItem{{Ticker: "TEST", Name: "测试邮件",
-		Fired: []Condition{{Label: "测试", Text: "能收到这封邮件，说明提醒的邮件设置是对的"}},
+		Fired: []Condition{{Label: "测试", Text: "SMTP 邮件通知配置测试成功。"}},
 		Snap:  Snapshot{AsOf: time.Now().Format(time.DateOnly), Price: 100, Drawdown: -0.3, Basis: "—"}}}}
 	html, err := d.HTML()
 	if err != nil {

@@ -46,27 +46,27 @@ export function ProMetrics({ a }: { a?: Analysis }) {
   return (
     <div className="card">
       <div className="card-head">
-        <strong>专业指标</strong>
-        <span>辅助判断，不参与筛选 · 走势 = 近 6 个财年 + 最新 TTM，悬停看数值</span>
+        <strong>深度财务体检</strong>
+        <span>近 6 个财年 + 最新滚动 12 个月走势 · 悬停折线可看历年数值</span>
       </div>
       <div className="scores">
         {a.fscore && (
           <div className="score">
-            <span>Piotroski F 分数</span>
+            <span>Piotroski F 分数（9 项财务改善检验）</span>
             <b className={a.fscore.value >= 7 ? "good" : a.fscore.value <= 3 ? "bad" : ""}>{a.fscore.value} / {a.fscore.max}</b>
             <small>
-              {a.fscore.period}。未通过：{a.fscore.items.filter((i) => !i.pass).map((i) => i.name).join("、") || "无"}。≥ 7 说明基本面在改善，≤ 3 在恶化。
+              {a.fscore.period} · 综合检验盈利、杠杆与周转同比变化（≥7 基本面改善，≤3 边际恶化）；未过项：{a.fscore.items.filter((i) => !i.pass).map((i) => i.name).join("、") || "无"}
             </small>
           </div>
         )}
         {a.zscore && (
           <div className="score">
-            <span>Altman Z 分数</span>
+            <span>Altman Z 分数（资产负债稳健度）</span>
             <b className={a.zscore.zone === "safe" ? "good" : a.zscore.zone === "distress" ? "bad" : ""}>{a.zscore.value.toFixed(1)} · {zoneLabel[a.zscore.zone]}</b>
-            <small>&gt; 3 破产风险低，&lt; 1.8 有财务困境风险。原公式针对制造业，对轻资产公司只作粗筛。</small>
+            <small>综合营运资金、留存收益与负债率的偿债安全模型（&gt; 3.0 安全区，&lt; 1.8 困境区；轻资产公司仅供参考）</small>
           </div>
         )}
-        {roic && <div className="score"><span>ROIC</span><b className={roic.tone}>{fmt(roic, roic.value)}</b><small>{roic.asOf} · {roic.note}</small></div>}
+        {roic && <div className="score"><span>ROIC（投入资本回报率）</span><b className={roic.tone}>{fmt(roic, roic.value)}</b><small>{roic.asOf} · {roic.note}</small></div>}
       </div>
       <details className="metric-details"><summary>全部专业指标与历史走势</summary><div className="mgroups">
         {a.groups.map((g) => (
@@ -93,10 +93,10 @@ export function ProMetrics({ a }: { a?: Analysis }) {
 
 export function heat(r: number | null) {
   if (r == null) return { label: "历史不足", cls: "" };
-  if (r >= 2) return { label: `明显升温 ×${r.toFixed(1)}`, cls: "hot" };
-  if (r >= 1.3) return { label: `升温 ×${r.toFixed(1)}`, cls: "warm" };
-  if (r <= 0.7) return { label: `降温 ×${r.toFixed(2)}`, cls: "cool" };
-  return { label: `平常 ×${r.toFixed(2)}`, cls: "" };
+  if (r >= 2) return { label: `热度激增 ×${r.toFixed(1)}`, cls: "hot" };
+  if (r >= 1.3) return { label: `明显升温 +${Math.round((r - 1) * 100)}%`, cls: "warm" };
+  if (r <= 0.7) return { label: `明显降温 −${Math.round((1 - r) * 100)}%`, cls: "cool" };
+  return { label: "热度平稳", cls: "" };
 }
 
 export function AttentionChart({ s }: { s: AttentionSeries }) {
@@ -147,8 +147,7 @@ export function AttentionCard({ profile, error }: { profile: Profile | null; err
         </div>
       )}
       <p className="small muted att-foot">
-        成交量看市场资金的关注，维基百科浏览量看大众的好奇心。X 社交观点见下方 Grok 搜索结果。
-        "跌了很多、关注度却在降温"往往是被市场遗忘的阶段；"关注度暴涨"多半有新闻事件，先看新闻再判断。
+        成交量看资金热度，维基看公众关注，X 舆情见下方。
       </p>
       </details>
     </div>

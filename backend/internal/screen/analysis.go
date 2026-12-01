@@ -194,11 +194,11 @@ func analyze(c *model.Company, v *Valuation, fxLatest float64) *Analysis {
 	cogs := func(y *model.Year) *float64 { return sub(y.Revenue, y.GrossProfit) }
 
 	a := &Analysis{}
-	a.Groups = append(a.Groups, MetricGroup{Title: "盈利质量：利润是不是真金白银", Metrics: []Metric{
-		metric("FCF / 净利润", "pct", "现金转化率；长期 < 70% 说明利润含水分或投入很重",
+	a.Groups = append(a.Groups, MetricGroup{Title: "盈利质量", Metrics: []Metric{
+		metric("FCF / 净利润", "pct", "净利润转化为自由现金流的比例；长期低于 70% 说明利润现金含金量偏弱或资本开支较重",
 			func(y, _ *model.Year) *float64 { return div(y.FCF, positive(y.NetIncome)) },
 			func(v *float64) string { return tone(v, 0.9, 0.7, false) }),
-		metric("应计比率", "pct", "(净利润 − 经营现金流) ÷ 平均总资产；越高越可能是会计利润，> 10% 警惕",
+		metric("应计比率", "pct", "(净利润 − 经营现金流) ÷ 平均总资产；高于 10% 说明账面利润中应收与应计项目偏多，现金支撑偏弱",
 			func(y, p *model.Year) *float64 {
 				var pa *float64
 				if p != nil {
@@ -207,10 +207,10 @@ func analyze(c *model.Company, v *Valuation, fxLatest float64) *Analysis {
 				return div(sub(y.NetIncome, y.OCF), avg(y.Assets, pa))
 			},
 			func(v *float64) string { return tone(v, 0.0, 0.1, true) }),
-		metric("股权激励 / 收入", "pct", "SBC 是真实成本；> 10% 时，FCF 被明显美化",
+		metric("股权激励 / 收入", "pct", "股权激励属于股东实际承担的薪酬成本；高于 10% 时表观自由现金流会被明显高估",
 			func(y, _ *model.Year) *float64 { return div(y.SBC, y.Revenue) },
 			func(v *float64) string { return tone(v, 0.03, 0.10, true) }),
-		metric("扣除 SBC 后 FCF 利润率", "pct", "把股权激励当现金成本扣掉后的 FCF 利润率",
+		metric("扣除 SBC 后 FCF 利润率", "pct", "将股权激励视作现金成本扣除后，股东实际可获的真实自由现金流利润率",
 			func(y, _ *model.Year) *float64 {
 				if y.SBC == nil {
 					return nil
@@ -218,11 +218,11 @@ func analyze(c *model.Company, v *Valuation, fxLatest float64) *Analysis {
 				return div(sub(y.FCF, y.SBC), y.Revenue)
 			},
 			func(v *float64) string { return tone(v, 0.10, 0.03, false) }),
-		metric("资本开支 / 折旧", "x", "< 1 可能在吃老本；> 2 说明在扩张投入，看回报是否跟上",
+		metric("资本开支 / 折旧", "x", "< 1x 代表新增投入低于存量折旧（收缩或轻资产维护）；> 2x 代表正处产能扩张期",
 			func(y, _ *model.Year) *float64 { return div(y.Capex, y.DA) }, nil),
 	}})
-	a.Groups = append(a.Groups, MetricGroup{Title: "资本回报：护城河的直接证据", Metrics: []Metric{
-		metric("ROIC", "pct", "税后经营利润 ÷ (有息负债 + 股东权益 − 现金)；现金多到让分母为负时改为不扣现金（偏保守）；持续 > 15% 通常意味着护城河",
+	a.Groups = append(a.Groups, MetricGroup{Title: "资本回报", Metrics: []Metric{
+		metric("ROIC", "pct", "税后经营利润 ÷ 投入资本；衡量主业运用资本创造回报的效率，长期高于 15% 通常对应较强竞争壁垒",
 			func(y, _ *model.Year) *float64 {
 				ic := sub(add(y.Debt, y.Equity), y.Cash)
 				if ic != nil && *ic <= 0 {
@@ -231,14 +231,14 @@ func analyze(c *model.Company, v *Valuation, fxLatest float64) *Analysis {
 				return div(nopat(y), positive(ic))
 			},
 			func(v *float64) string { return tone(v, 0.15, 0.08, false) }),
-		metric("ROE", "pct", "净利润 ÷ 股东权益；高杠杆或大额回购会把 ROE 抬高，结合负债看",
+		metric("ROE", "pct", "净利润 ÷ 股东权益；需结合负债率看待，高财务杠杆或大额回购缩减净资产均会推高 ROE",
 			func(y, _ *model.Year) *float64 { return div(y.NetIncome, positive(y.Equity)) },
 			func(v *float64) string { return tone(v, 0.15, 0.08, false) }),
-		metric("毛利率", "pct", "定价权的直接体现；看趋势比看水平更重要",
+		metric("毛利率", "pct", "反映产品定价权与直接成本控制能力；连续下行时需排查价格战或成本转嫁受阻",
 			func(y, _ *model.Year) *float64 { return div(y.GrossProfit, y.Revenue) }, nil),
-		metric("营业利润率", "pct", "连续下滑时，要分清是主动投入还是竞争恶化",
+		metric("营业利润率", "pct", "主营业务核心盈利水平；走弱时需区分阶段性战略投入与费用率失控",
 			func(y, _ *model.Year) *float64 { return div(y.OpIncome, y.Revenue) }, nil),
-		metric("收入同比", "pct", "TTM 与一年前的 TTM 比较",
+		metric("收入同比", "pct", "与上年同期同口径相比的营业收入增速",
 			func(y, p *model.Year) *float64 {
 				if p == nil {
 					return nil
@@ -247,22 +247,22 @@ func analyze(c *model.Company, v *Valuation, fxLatest float64) *Analysis {
 			},
 			func(v *float64) string { return tone(v, 0.05, -0.03, false) }),
 	}})
-	a.Groups = append(a.Groups, MetricGroup{Title: "偿债能力：坏情况下能不能扛住", Metrics: []Metric{
-		metric("净债务 / EBITDA", "x", "< 1 很稳；> 3 在下行周期里有压力；负数表示净现金",
+	a.Groups = append(a.Groups, MetricGroup{Title: "偿债能力", Metrics: []Metric{
+		metric("净债务 / EBITDA", "x", "按当前经营现金盈利偿还净有息负债所需年数；< 1x 稳健，> 3x 偿债压力偏高，负值代表持有净现金",
 			func(y, _ *model.Year) *float64 { return div(sub(y.Debt, y.Cash), positive(ebitda(y))) },
 			func(v *float64) string { return tone(v, 1, 3, true) }),
-		metric("利息保障倍数", "x", "营业利润 ÷ 利息支出；< 3 时，利润下滑可能伤到偿债",
+		metric("利息保障倍数", "x", "营业利润对利息支出的覆盖倍数；低于 3x 说明盈利缓冲较薄，抗周期波动能力偏弱",
 			func(y, _ *model.Year) *float64 { return div(y.OpIncome, positive(y.Interest)) },
 			func(v *float64) string { return tone(v, 8, 3, false) }),
-		metric("流动比率", "x", "流动资产 ÷ 流动负债；< 1 要看现金流是否足以覆盖短债",
+		metric("流动比率", "x", "流动资产 ÷ 流动负债；衡量一年内短期债务的变现覆盖能力，< 1x 需关注短期流动性",
 			func(y, _ *model.Year) *float64 { return div(y.CurAssets, positive(y.CurLiab)) },
 			func(v *float64) string { return tone(v, 1.5, 1, false) }),
-		metric("商誉与无形资产 / 总资产", "pct", "> 40% 时，账面资产大多来自收购，减值风险更大",
+		metric("商誉与无形资产 / 总资产", "pct", "历史外延并购积累的溢价资产占比；高于 40% 时需留意业绩不及预期引发的商誉减值风险",
 			func(y, _ *model.Year) *float64 { return div(add(y.Goodwill, y.Intangibles), positive(y.Assets)) },
 			func(v *float64) string { return tone(v, 0.2, 0.4, true) }),
 	}})
 	shareholder := MetricGroup{Title: "股东回报与稀释", Metrics: []Metric{
-		metric("股本变化（同比）", "pct", "负数 = 回购减少了股本；持续为正 = 稀释",
+		metric("股本变化（同比）", "pct", "总稀释股本的年度增减；负值代表净回购缩股（增厚每股权益），持续正增长则意味着股东权益被稀释",
 			func(y, p *model.Year) *float64 {
 				if p == nil {
 					return nil
@@ -270,16 +270,16 @@ func analyze(c *model.Company, v *Valuation, fxLatest float64) *Analysis {
 				return sub(div(y.Shares, positive(p.Shares)), model.F(1))
 			},
 			func(v *float64) string { return tone(v, -0.01, 0.02, true) }),
-		metric("回购 / 股权激励", "x", "< 1 说明回购连股权激励带来的稀释都抵不掉",
+		metric("回购 / 股权激励", "x", "衡量股份回购能否抵消员工股权激励的摊薄；低于 1x 说明回购规模尚不足以对冲新增发股",
 			func(y, _ *model.Year) *float64 { return div(y.Buyback, positive(y.SBC)) },
 			func(v *float64) string { return tone(v, 1.5, 1, false) }),
-		metric("回购 + 分红 / FCF", "pct", "FCF 里有多少还给了股东；> 100% 可能在借钱回购",
+		metric("回购 + 分红 / FCF", "pct", "自由现金流用于直接回馈股东的比例；持续高于 100% 往往依赖消耗存量现金或举债维持",
 			func(y, _ *model.Year) *float64 { return div(add(y.Buyback, y.Dividends), positive(y.FCF)) }, nil),
 	}}
 	if v != nil && v.MarketCapUSD > 0 {
 		mcapLocal := v.MarketCapUSD * fxLatest
 		shareholder.Metrics = append(shareholder.Metrics, Metric{Name: "股东收益率（回购 + 分红）÷ 市值", Format: "pct",
-			Note:  "按最近 12 个月的现金回购和分红计算",
+			Note:  "按当前市值买入，每年通过现金分红与股份回购直接获得的综合回报率",
 			AsOf:  latestLabel(c),
 			Value: div(add(latest.Buyback, latest.Dividends), model.F(mcapLocal)),
 		})
@@ -288,7 +288,7 @@ func analyze(c *model.Company, v *Valuation, fxLatest float64) *Analysis {
 	}
 	a.Groups = append(a.Groups, shareholder)
 	a.Groups = append(a.Groups, MetricGroup{Title: "营运效率", Metrics: []Metric{
-		metric("应收账款周转天数", "days", "持续上升可能是放宽信用条件来冲收入",
+		metric("应收账款周转天数", "days", "下游客户平均回款天数；周转显著放慢时，需留意是否通过放宽信用账期维持收入增长",
 			func(y, _ *model.Year) *float64 {
 				d := div(y.Receivables, positive(y.Revenue))
 				if d == nil {
@@ -296,7 +296,7 @@ func analyze(c *model.Company, v *Valuation, fxLatest float64) *Analysis {
 				}
 				return model.F(*d * 365)
 			}, nil),
-		metric("存货周转天数", "days", "持续上升可能是需求变弱、存货积压",
+		metric("存货周转天数", "days", "存货平均消化周期；天数持续拉长通常反映终端销售放缓或库存积压",
 			func(y, _ *model.Year) *float64 {
 				d := div(y.Inventory, positive(cogs(y)))
 				if d == nil {
@@ -304,9 +304,9 @@ func analyze(c *model.Company, v *Valuation, fxLatest float64) *Analysis {
 				}
 				return model.F(*d * 365)
 			}, nil),
-		metric("研发 / 收入", "pct", "科技与医药公司的未来投入",
+		metric("研发 / 收入", "pct", "研发投入占营业收入比重，反映产品迭代与技术壁垒投入强度",
 			func(y, _ *model.Year) *float64 { return div(y.RD, y.Revenue) }, nil),
-		metric("销售及管理费用 / 收入", "pct", "上升而收入不涨，说明获客变贵或经营效率下降",
+		metric("销售及管理费用 / 收入", "pct", "期间费用占收入比重；费用率上升而收入停滞，通常表明获客成本上升或规模效应减弱",
 			func(y, _ *model.Year) *float64 { return div(y.SGA, y.Revenue) }, nil),
 	}})
 

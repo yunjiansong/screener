@@ -174,9 +174,28 @@ func TestSkillPromptIsFactsOnly(t *testing.T) {
 		}
 	}
 	p = buildSkillPrompt(r, &store.Skill{Instructions: "x", Include: []string{IncludeScreen, IncludeJudgement}}, in, time.Now())
-	for _, want := range []string{"筛选结果", "上行空间", "投资者自己的判断", "这些是观点而不是事实"} {
+	for _, want := range []string{"筛选结果", "上行空间", "投资者自己的判断", "属参考观点，非客观事实"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("opted-in material %q missing", want)
 		}
+	}
+}
+
+func TestConcurrentCodexPending(t *testing.T) {
+	a := job{CIK: 1, Engine: "codex", Kind: "skill", SkillID: 1}
+	b := job{CIK: 1, Engine: "codex", Kind: "skill", SkillID: 2}
+	c := job{CIK: 2, Engine: "codex", Kind: "skill", SkillID: 1}
+	r := &Runner{queued: map[string]job{keyOf(a): a, keyOf(b): b, keyOf(c): c}, active: map[string]*job{keyOf(a): &a, keyOf(b): &b}}
+	p := r.Pending(1)
+	if len(p) != 2 || !p[0].Active || !p[1].Active {
+		t.Fatalf("parallel skills not active: %+v", p)
+	}
+	delete(r.active, keyOf(a))
+	p = r.Pending(1)
+	if p[0].Active || !p[1].Active {
+		t.Fatalf("finishing one cleared another: %+v", p)
+	}
+	if p = r.Pending(2); len(p) != 1 || p[0].Active {
+		t.Fatalf("queued job marked active: %+v", p)
 	}
 }

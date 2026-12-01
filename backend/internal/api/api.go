@@ -25,20 +25,22 @@ import (
 	"stockscreener/internal/profile"
 	"stockscreener/internal/screen"
 	"stockscreener/internal/store"
+	"stockscreener/internal/trend"
 	"stockscreener/internal/yahoo"
 )
 
 type Server struct {
-	cfg     config.Config
-	st      *store.Store
-	mu      sync.Mutex
-	running bool
-	ctx     context.Context
-	pc      profile.Clients
-	Alerts  *alerts.Scanner
-	AI      *diagnose.Runner
-	cal     *calendar.Service
-	peers   peerCache
+	cfg        config.Config
+	st         *store.Store
+	mu         sync.Mutex
+	running    bool
+	ctx        context.Context
+	pc         profile.Clients
+	Alerts     *alerts.Scanner
+	AI         *diagnose.Runner
+	cal        *calendar.Service
+	refreshing sync.Map // tickers with a manual evaluation update in progress
+	peers      peerCache
 }
 
 func New(ctx context.Context, cfg config.Config, st *store.Store) *Server {
@@ -68,6 +70,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/earnings", s.earnings)
 	mux.HandleFunc("GET /api/falsify/metrics", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, screen.FalsifyMetricDefs) })
 	mux.HandleFunc("GET /api/companies/{ticker}/profile", s.profile)
+	mux.HandleFunc("GET /api/companies/{ticker}/sma", s.sma)
 	mux.HandleFunc("PUT /api/judgements/{cik}", s.saveJudgement)
 	mux.HandleFunc("DELETE /api/judgements/{cik}", s.deleteJudgement)
 	mux.HandleFunc("GET /api/watchlist", s.watchlist)
@@ -90,11 +93,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/companies/{ticker}/skills/{id}/run", s.runSkill)
 	mux.HandleFunc("GET /api/companies/{ticker}/skill-prompt", s.skillPrompt)
 	mux.HandleFunc("DELETE /api/skill-runs/{id}", s.deleteSkillRun)
-	mux.HandleFunc("POST /api/companies/{ticker}/quarterly", s.refreshQuarterly)
-	mux.HandleFunc("POST /api/companies/{ticker}/price", s.refreshPrice)
+	mux.HandleFunc("POST /api/companies/{ticker}/refresh", s.singleRefresh(s.refreshCompany))
+	mux.HandleFunc("POST /api/companies/{ticker}/quarterly", s.singleRefresh(s.refreshQuarterly))
+	mux.HandleFunc("POST /api/companies/{ticker}/price", s.singleRefresh(s.refreshPrice))
 	mux.HandleFunc("GET /api/ai/status", s.aiStatus)
 	mux.HandleFunc("PUT /api/ai/settings", s.putAISettings)
 	mux.HandleFunc("POST /api/ai/batch", s.startAIBatch)
+	mux.HandleFunc("/api/", http.NotFound)
 	mux.Handle("/", spa(s.cfg.FrontendDir))
 	return mux
 }
@@ -212,6 +217,33 @@ func (s *Server) profile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, profile.Build(ctx, s.pc, profile.Company{CIK: head.CIK, Ticker: head.Ticker, Name: head.Name}))
 }
 
+// sma serves daily/weekly simple moving averages from ~2 years of daily closes, fetched on
+// demand for one company already in the latest run (no bulk download).
+func (s *Server) sma(w http.ResponseWriter, r *http.Request) {
+	run, err := s.st.LatestDoneRun()
+	if err != nil || run == nil {
+		http.NotFound(w, r)
+		return
+	}
+	detail, err := s.st.Detail(run.ID, strings.ToUpper(r.PathValue("ticker")))
+	if err != nil || detail == nil {
+		http.NotFound(w, r)
+		return
+	}
+	var head struct {
+		Ticker string `json:"ticker"`
+	}
+	_ = json.Unmarshal(detail, &head)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	ch, err := s.pc.Yahoo.DailyHistory(ctx, head.Ticker)
+	if err != nil {
+		http.Error(w, "日线行情获取失败: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, trend.Build(ch, time.Now()))
+}
+
 var verdicts = map[string]bool{"": true, "external": true, "internal": true, "unsure": true, "watch": true, "reject": true}
 
 var reviewDate = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})?$`)
@@ -219,7 +251,7 @@ var reviewDate = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})?$`)
 func (s *Server) saveJudgement(w http.ResponseWriter, r *http.Request) {
 	cik, err := strconv.Atoi(r.PathValue("cik"))
 	if err != nil {
-		http.Error(w, "bad cik", http.StatusBadRequest)
+		http.Error(w, "无效的 cik 参数", http.StatusBadRequest)
 		return
 	}
 	var j store.Judgement
@@ -260,7 +292,7 @@ func (s *Server) saveJudgement(w http.ResponseWriter, r *http.Request) {
 func (s *Server) deleteJudgement(w http.ResponseWriter, r *http.Request) {
 	cik, err := strconv.Atoi(r.PathValue("cik"))
 	if err != nil {
-		http.Error(w, "bad cik", http.StatusBadRequest)
+		http.Error(w, "无效的 cik 参数", http.StatusBadRequest)
 		return
 	}
 	if err := s.st.DeleteJudgement(cik); err != nil {
@@ -349,7 +381,7 @@ func (s *Server) watchlist(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) putWatch(w http.ResponseWriter, r *http.Request) {
 	cik, err := strconv.Atoi(r.PathValue("cik"))
 	if err != nil {
-		http.Error(w, "bad cik", http.StatusBadRequest)
+		http.Error(w, "无效的 cik 参数", http.StatusBadRequest)
 		return
 	}
 	var body struct {
@@ -377,7 +409,7 @@ func (s *Server) putWatch(w http.ResponseWriter, r *http.Request) {
 func (s *Server) deleteWatch(w http.ResponseWriter, r *http.Request) {
 	cik, err := strconv.Atoi(r.PathValue("cik"))
 	if err != nil {
-		http.Error(w, "bad cik", http.StatusBadRequest)
+		http.Error(w, "无效的 cik 参数", http.StatusBadRequest)
 		return
 	}
 	if err := s.st.RemoveWatch(cik); err != nil {
@@ -524,14 +556,20 @@ func (s *Server) diagnosisPrompt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = w.Write([]byte(prompt + "\n请按以下结构用中文回答：结论（错杀 / 定价合理 / 价值陷阱 / 看不清）与信心 1–5、一句话结论、市场在担心什么、" +
-		"这是暂时/外部的还是内在恶化、看多理由、看空理由、证伪条件、接下来要盯什么、数据疑点。\n"))
+	prompt = strings.Replace(prompt, "严格按给定 JSON 结构输出。", "请用自然流畅、富有洞察力的简体中文 Markdown 撰写一份买方深度备忘录（开口直奔结论，不要写免责套话或推算草稿）。", 1)
+	_, _ = w.Write([]byte(prompt + "\n建议包含以下脉络：\n" +
+		"1. **一句话拍板与把握度**：直接亮明倾向（错杀 / 定价合理 / 价值陷阱）与把握度（1–5 分），点破最核心的理由。\n" +
+		"2. **生意底色与护城河**：它靠什么留住客户、守住利润？眼下这道壁垒是在加深还是松动？\n" +
+		"3. **市场在怕什么 vs 真相是什么**：现价计入了多悲观的预期？对比财报现金流与同行表现，这波逆风是暂时阵痛还是结构性恶化？\n" +
+		"4. **多空硬碰硬**：最站得住脚的看多底气 vs 最不能自欺欺人的看空隐患。\n" +
+		"5. **独立算一笔估值账**：悲观 / 基准 / 乐观情景下的每股价值区间与核心假设。\n" +
+		"6. **证伪红线与下季路标**：未来看到什么信号必须认错？下份财报最该盯紧哪两个数字？\n"))
 }
 
 func (s *Server) deleteDiagnosis(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
-		http.Error(w, "bad id", http.StatusBadRequest)
+		http.Error(w, "无效的 id 参数", http.StatusBadRequest)
 		return
 	}
 	if err := s.st.DeleteDiagnosis(id); err != nil {

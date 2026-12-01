@@ -13,6 +13,12 @@ export interface Mark {
   down: boolean;
 }
 
+// A second series drawn over the first on the same y axis (e.g. a moving average of the price).
+export interface Overlay {
+  label: string;
+  values: (number | null | undefined)[]; // aligned with data; null = no value (e.g. not enough history)
+}
+
 interface Props {
   title: string;
   note?: string;
@@ -25,6 +31,9 @@ interface Props {
   xTicks?: "years" | "months";
   shadeFrom?: number; // shade from this index to the end (e.g. "the last 30 days")
   marks?: Mark[]; // annotated points, e.g. news with a big price reaction
+  overlay?: Overlay;
+  seriesLabel?: string; // legend name of the main series (shown when there is an overlay)
+  dayTooltip?: boolean; // tooltip shows YYYY-MM-DD instead of YYYY-MM
 }
 
 const DEFAULT_W = 600;
@@ -33,7 +42,7 @@ const PAD = { top: 10, right: 78, bottom: 26, left: 42 };
 
 // Single-series line chart with a crosshair tooltip. Reference lines are dashed and
 // direct-labeled at the right edge, so no legend is needed.
-export function LineChart({ title, note, data, format, refLines = [], log = false, marks = [], height, xTicks = "years", shadeFrom, width }: Props) {
+export function LineChart({ title, note, data, format, refLines = [], log = false, marks = [], height, xTicks = "years", shadeFrom, width, overlay, seriesLabel = "收盘价", dayTooltip = false }: Props) {
   const H = height ?? DEFAULT_H;
   const W = width ?? DEFAULT_W;
   const [hover, setHover] = useState<number | null>(null);
@@ -41,6 +50,10 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
   // Keep positions aligned with the input so refLine.fromIndex / marks index the same series.
   const points = useMemo(() => data.map((d) => ({ date: d.date, value: d.value != null && isFinite(d.value) && (!log || d.value > 0) ? d.value : null })), [data, log]);
   const valid = points.filter((p) => p.value != null) as { date: string; value: number }[];
+  const ov = useMemo(
+    () => (overlay ? data.map((_, i) => { const v = overlay.values[i]; return v != null && isFinite(v) && (!log || v > 0) ? v : null; }) : []),
+    [overlay, data, log],
+  );
 
   const caption = (
     <figcaption>
@@ -58,7 +71,7 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
 
   const T = (v: number) => (log ? Math.log(v) : v);
   const inv = (t: number) => (log ? Math.exp(t) : t);
-  const values = [...valid.map((p) => p.value), ...refLines.map((r) => r.value)].filter((v) => !log || v > 0).map(T);
+  const values = [...valid.map((p) => p.value), ...refLines.map((r) => r.value), ...(ov.filter((v) => v != null) as number[])].filter((v) => !log || v > 0).map(T);
   const rawMin = Math.min(...values);
   let lo = rawMin;
   let hi = Math.max(...values);
@@ -90,6 +103,14 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
     line += `${pen ? "L" : "M"}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`;
     pen = true;
   });
+  let ovLine = "";
+  pen = false;
+  ov.forEach((v, i) => {
+    if (v == null) return void (pen = false);
+    ovLine += `${pen ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
+    pen = true;
+  });
+  const ovLastI = ov.length - 1 - [...ov].reverse().findIndex((v) => v != null);
   const firstI = points.findIndex((p) => p.value != null);
   const lastI = points.length - 1 - [...points].reverse().findIndex((p) => p.value != null);
   const area = `${line}L${x(lastI).toFixed(1)},${base}L${x(firstI).toFixed(1)},${base}Z`;
@@ -99,7 +120,8 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
       ? points.map((p, i) => ({ i, year: p.date.slice(0, 4), month: p.date.slice(5, 7) })).filter((p) => p.month === "01" && Number(p.year) % 2 === 0)
       : points
           .map((p, i) => ({ i, year: `${Number(p.date.slice(5, 7))}月`, first: i > 0 && p.date.slice(0, 7) !== points[i - 1].date.slice(0, 7) }))
-          .filter((p) => p.first);
+          .filter((p) => p.first)
+          .filter((_, k, all) => k % Math.ceil(all.length / 8) === 0); // at most ~8 month labels
 
   const onMove = (e: React.PointerEvent<SVGSVGElement>) => {
     const rect = svgRef.current!.getBoundingClientRect();
@@ -110,10 +132,17 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
   };
 
   const h = hover == null ? null : (points[hover] as { date: string; value: number });
+  const hOv = hover == null ? null : (ov[hover] ?? null);
   const last = points[lastI] as { date: string; value: number };
   return (
     <figure className="chart">
       {caption}
+      {overlay && (
+        <div className="chart-legend" aria-hidden="true">
+          <span><i className="swatch series-swatch" />{seriesLabel}</span>
+          <span><i className="swatch overlay-swatch" />{overlay.label}</span>
+        </div>
+      )}
       <div className="chart-wrap">
         <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${title}，最新 ${format(last.value)}`} onPointerMove={onMove} onPointerLeave={() => setHover(null)}>
           {ticks.map((t) => (
@@ -142,6 +171,12 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
             </g>
           ))}
           <path className="series" d={line} />
+          {ovLine && <path className="overlay" d={ovLine} />}
+          {ovLine && ovLastI >= 0 && (
+            <text className="overlay-label" x={W - PAD.right + 6} y={y(ov[ovLastI]!)} dy="0.32em">
+              {overlay!.label}
+            </text>
+          )}
           <circle className="end-dot" cx={x(lastI)} cy={y(last.value)} r={4} />
           {marks.map((m) => {
             const p = points[m.index];
@@ -160,16 +195,33 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
             <g>
               <line className="crosshair" x1={x(hover!)} x2={x(hover!)} y1={PAD.top} y2={base} />
               <circle className="hover-dot" cx={x(hover!)} cy={y(h.value)} r={4.5} />
+              {hOv != null && <circle className="hover-dot overlay-dot" cx={x(hover!)} cy={y(hOv)} r={4} />}
             </g>
           )}
         </svg>
         {h && (
           <div className="tooltip" style={{ left: `${(x(hover!) / W) * 100}%`, transform: hover! > points.length / 2 ? "translateX(-108%)" : "translateX(8%)" }}>
-            <span className="muted">{h.date.slice(0, 7)}</span>
+            <span className="muted">{dayTooltip ? h.date : h.date.slice(0, 7)}</span>
+            {overlay && <span className="muted">{seriesLabel}</span>}
             <strong>{format(h.value)}</strong>
+            {overlay && (
+              <>
+                <span className="muted">{overlay.label}</span>
+                {hOv != null ? (
+                  <>
+                    <strong>{format(hOv)}</strong>
+                    <span>{fmtDev(h.value / hOv - 1)}</span>
+                  </>
+                ) : (
+                  <span className="muted">历史不足</span>
+                )}
+              </>
+            )}
           </div>
         )}
       </div>
     </figure>
   );
 }
+
+export const fmtDev = (d: number) => `${d >= 0 ? "+" : ""}${(d * 100).toFixed(1)}%`;

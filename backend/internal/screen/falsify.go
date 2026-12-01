@@ -133,7 +133,7 @@ func EvalFalsify(rules []FalsifyRule, m map[string]float64) []FalsifyHit {
 		}
 		if hit {
 			d := metricDef(r.Metric)
-			hits = append(hits, FalsifyHit{r, v, fmt.Sprintf("%s %s，%s你设的 %s", d.Label, fmtMetric(d.Format, v), opText[r.Op], fmtMetric(d.Format, r.Value))})
+			hits = append(hits, FalsifyHit{r, v, fmt.Sprintf("%s %s（%s阈值 %s）", d.Label, fmtMetric(d.Format, v), opText[r.Op], fmtMetric(d.Format, r.Value))})
 		}
 	}
 	return hits

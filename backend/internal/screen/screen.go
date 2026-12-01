@@ -138,15 +138,15 @@ func Evaluate(c *model.Company, m *Market, cfg config.Config, now time.Time) *Ev
 	e := &Evaluation{Company: *c}
 	e.Quality, e.Checks = quality(c, cfg.Quality, now)
 	if t := c.TTM; len(t) > 0 && t[len(t)-1].Source == "yahoo" {
-		e.Notes = append(e.Notes, "该公司不提交 10-Q：最近 12 个月（截至 "+t[len(t)-1].End+"）由 Yahoo 的 4 个季度数据相加得到，不是 SEC XBRL，口径可能与年报略有出入；更早的期间仍用年报")
+		e.Notes = append(e.Notes, "该公司不披露美股季报（10-Q），最新滚动 12 个月数据（截至 "+t[len(t)-1].End+"）由 Yahoo 近 4 季加总，与年报审计口径可能略有出入")
 	}
 	if latest := c.Latest(); len(c.TTM) == 0 && latest.End < now.AddDate(0, -6, 0).Format(time.DateOnly) {
-		e.Notes = append(e.Notes, "财务数据截至 "+latest.End+"：该公司不提交季报（多为外国公司，季度业绩只发新闻稿），最近的变化请看新闻")
+		e.Notes = append(e.Notes, "财报数据停留在 "+latest.End+"（该公司不披露季报，近半年经营变化请重点结合新闻排查）")
 	}
 	if latest := c.Latest(); latest.CapexImputed {
-		e.Notes = append(e.Notes, "最近 12 个月未标注资本开支，FCF 按该公司历史资本开支/收入中位数估算")
+		e.Notes = append(e.Notes, "近 12 个月未单独披露资本开支，自由现金流按历史常态的「资本开支 ÷ 收入」比例估算")
 	} else if latest.Capex == nil {
-		e.Notes = append(e.Notes, "未找到资本开支科目，FCF 按经营现金流计，可能高估")
+		e.Notes = append(e.Notes, "财报未单列资本开支科目，自由现金流暂按经营现金流计（可能偏乐观）")
 	}
 	if m != nil {
 		e.Notes = append(e.Notes, m.Errors...)
@@ -267,16 +267,16 @@ const (
 func weedChecks(q *Quality) []Check {
 	var out []Check
 	if v := q.InterestCover; v != nil {
-		out = append(out, Check{Layer: 1, Name: "去劣：利息覆盖（营业利润 ÷ 利息，近 3 期中位）", Pass: true, Value: fmt.Sprintf("%.1f 倍", *v),
-			Rule: fmt.Sprintf("≥ %.0f 倍（预警，不淘汰）", minInterestCover), Warn: *v < minInterestCover})
+		out = append(out, Check{Layer: 1, Name: "预警：利息保障（近 3 期中位）", Pass: true, Value: fmt.Sprintf("%.1fx", *v),
+			Rule: fmt.Sprintf("≥ %.0fx（仅预警）", minInterestCover), Warn: *v < minInterestCover})
 	}
 	if v := q.OCFToNI; v != nil {
-		out = append(out, Check{Layer: 1, Name: "去劣：5 年经营现金流 ÷ 净利润", Pass: true, Value: fmt.Sprintf("%.2f", *v),
-			Rule: fmt.Sprintf("≥ %.1f（预警，不淘汰）", minOCFToNI), Warn: *v < minOCFToNI})
+		out = append(out, Check{Layer: 1, Name: "预警：5 年经营现金流 ÷ 净利润", Pass: true, Value: fmt.Sprintf("%.2f", *v),
+			Rule: fmt.Sprintf("≥ %.1f（仅预警）", minOCFToNI), Warn: *v < minOCFToNI})
 	}
 	if v := q.GrossMargin; v != nil {
-		out = append(out, Check{Layer: 1, Name: "去劣：毛利率（5 年中位）", Pass: true, Value: pct(v),
-			Rule: fmt.Sprintf("≥ %.0f%%（预警，不淘汰）", minGrossMargin*100), Warn: *v < minGrossMargin})
+		out = append(out, Check{Layer: 1, Name: "预警：5 年毛利率中位", Pass: true, Value: pct(v),
+			Rule: fmt.Sprintf("≥ %.0f%%（仅预警）", minGrossMargin*100), Warn: *v < minGrossMargin})
 	}
 	return out
 }
@@ -604,9 +604,9 @@ func hints(e *Evaluation) []Hint {
 	switch e.Currency {
 	case "USD":
 	case "CNY", "HKD":
-		h = append(h, Hint{"external", "中国相关公司：股价常受政策、地缘与中概折价影响"})
+		h = append(h, Hint{"external", "中概及大中华区业务：估值常受政策周期、地缘博弈与跨市场情绪折价影响"})
 	default:
-		h = append(h, Hint{"external", "以 " + e.Currency + " 报告的外国公司：可能受本国市场与汇率影响"})
+		h = append(h, Hint{"external", "非美元财报（" + e.Currency + "）：股价可能叠加本国宏观情绪与汇率波动折价"})
 	}
 	ys := e.Company.Recent()
 	if len(e.TTM) < 2 {
@@ -614,42 +614,48 @@ func hints(e *Evaluation) []Hint {
 	}
 	if n := len(ys); n >= 2 && ys[n-1].Revenue != nil && ys[n-2].Revenue != nil && *ys[n-2].Revenue > 0 {
 		if g := *ys[n-1].Revenue / *ys[n-2].Revenue - 1; g < -0.05 {
-			h = append(h, Hint{"internal", "最近 12 个月收入同比下滑 " + pct(&g)})
+			drop := -g
+			h = append(h, Hint{"internal", "近 12 个月营收同比萎缩 " + pct(&drop)})
 		}
 	}
 	last := ys[len(ys)-1]
 	if last := e.Company.Latest(); e.Quality.OpMargin != nil && last.OpIncome != nil && last.Revenue != nil && *last.Revenue > 0 {
 		if cur := *last.OpIncome / *last.Revenue; cur-*e.Quality.OpMargin < -opMarginDrop {
-			h = append(h, Hint{"internal", fmt.Sprintf("最近 12 个月营业利润率 %.1f%%，较 5 年中位 %.1f%% 下降 %.1f 个百分点：L1 通过的是历史，趋势在变差",
+			h = append(h, Hint{"internal", fmt.Sprintf("近期营业利润率降至 %.1f%%，较 5 年中位 %.1f%% 下滑 %.1f 个百分点",
 				cur*100, *e.Quality.OpMargin*100, -(cur-*e.Quality.OpMargin)*100)})
 		}
 	}
 	// Margins against the 5-year median use the latest 12 months, as the L1 trend checks do.
 	if last := e.Company.Latest(); e.Quality.GrossMargin != nil && last.GrossProfit != nil && last.Revenue != nil && *last.Revenue > 0 {
 		if cur := *last.GrossProfit / *last.Revenue; cur-*e.Quality.GrossMargin < -grossMarginDrop {
-			h = append(h, Hint{"internal", fmt.Sprintf("最近 12 个月毛利率 %.1f%%，较 5 年中位 %.1f%% 下降 %.1f 个百分点：定价权或产品结构在变",
+			h = append(h, Hint{"internal", fmt.Sprintf("近期毛利率降至 %.1f%%，较 5 年中位 %.1f%% 下滑 %.1f 个百分点",
 				cur*100, *e.Quality.GrossMargin*100, -(cur-*e.Quality.GrossMargin)*100)})
 		}
 	}
 	if g, cagr := latestGrowth(e.Company.Recent()), e.Quality.RevenueCAGR; g != nil && cagr != nil && *cagr >= minCAGRForSlow && *g < *cagr*revenueSlowdown && *g >= -0.05 { // a decline has its own hint above
-		h = append(h, Hint{"internal", fmt.Sprintf("收入增速从 5 年年均 %.1f%% 降到最近一年 %.1f%%：增长换挡，历史估值未必能回去", *cagr*100, *g*100)})
+		h = append(h, Hint{"internal", fmt.Sprintf("收入增速明显换挡：从 5 年年均 %.1f%% 放缓至近期 %.1f%%", *cagr*100, *g*100)})
 	}
 	if *last.FCF < 0 {
-		h = append(h, Hint{"internal", "最近 12 个月 FCF 为负"})
+		h = append(h, Hint{"internal", "近 12 个月自由现金流转负，造血失速"})
 	} else if v := e.Valuation; v != nil && v.LatestFCFvsAvg != nil && *v.LatestFCFvsAvg < 0.7 {
-		h = append(h, Hint{"internal", fmt.Sprintf("最近 12 个月 FCF 只有近3年均值的 %s：要弄清是主动投入还是竞争恶化", pct(v.LatestFCFvsAvg))})
+		h = append(h, Hint{"internal", fmt.Sprintf("近期自由现金流缩水至近 3 年均值的 %s", pct(v.LatestFCFvsAvg))})
 	}
 	if v := e.Quality.InterestCover; v != nil && *v < minInterestCover {
-		h = append(h, Hint{"internal", fmt.Sprintf("营业利润只够付 %.1f 倍利息（近 3 期中位）：偿债压力大，利润再降就可能出问题", *v)})
+		h = append(h, Hint{"internal", fmt.Sprintf("营业利润仅够覆盖 %.1f 倍利息（近 3 期中位），财务缓冲偏薄", *v)})
 	}
 	if v := e.Quality.OCFToNI; v != nil && *v < minOCFToNI {
-		h = append(h, Hint{"internal", fmt.Sprintf("5 年经营现金流只有净利润的 %.0f%%：利润含金量低，要查应收和存货", *v*100)})
+		h = append(h, Hint{"internal", fmt.Sprintf("5 年经营现金流仅占账面净利的 %.0f%%，利润含金量偏弱", *v*100)})
 	}
 	if s := e.Quality.ShareChange; s != nil && *s > 0.10 {
-		h = append(h, Hint{"internal", "5年股本稀释 " + pct(s)})
+		h = append(h, Hint{"internal", "过去 5 年总股本累计稀释 " + pct(s)})
 	}
 	if v := e.Valuation; v != nil && v.FCFChangeSinceHigh != nil && v.Drawdown <= -0.25 && *v.FCFChangeSinceHigh >= 0 {
-		h = append(h, Hint{"positive", fmt.Sprintf("股价较 5 年高点 %s，而正常化 FCF（近 3 个 12 个月期间均值）比股价见顶时 %+.0f%%：价格与基本面背离", pct(&v.Drawdown), *v.FCFChangeSinceHigh*100)})
+		dd := -v.Drawdown
+		if *v.FCFChangeSinceHigh >= 0.01 {
+			h = append(h, Hint{"positive", fmt.Sprintf("股价较 5 年高点回撤 %s，但常态自由现金流反比见顶时高 %.0f%%（价跌绩增）", pct(&dd), *v.FCFChangeSinceHigh*100)})
+		} else {
+			h = append(h, Hint{"positive", fmt.Sprintf("股价较 5 年高点深跌 %s，但常态自由现金流仍稳在见顶时水平（价跌绩稳）", pct(&dd))})
+		}
 	}
 	return h
 }
@@ -668,7 +674,8 @@ func AddPeerHints(evals []*Evaluation) {
 			continue
 		}
 		if med := *median(dds); med <= -0.25 {
-			e.Hints = append(e.Hints, Hint{"external", fmt.Sprintf("同行业(%s)优质公司 %d 家，中位回撤 %s：可能是行业或宏观因素", e.Industry, len(dds), pct(&med))})
+			drop := -med
+			e.Hints = append(e.Hints, Hint{"external", fmt.Sprintf("同行(%s)共 %d 家优质公司中位回撤 %s，属板块集体承压", e.Industry, len(dds), pct(&drop))})
 		}
 	}
 }

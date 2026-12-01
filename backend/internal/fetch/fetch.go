@@ -13,22 +13,41 @@ import (
 	"time"
 )
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound    = errors.New("not found")
+	ErrRateLimited = errors.New("429 Too Many Requests")
+)
 
 type Client struct {
-	hc       *http.Client
-	ua       string
-	cacheDir string
-	tokens   <-chan time.Time
+	hc          *http.Client
+	ua          string
+	cacheDir    string
+	tokens      <-chan time.Time
+	maxAttempts int
 }
 
 func New(userAgent, cacheDir string, requestsPerSecond float64) *Client {
 	return &Client{
-		hc:       &http.Client{Timeout: 60 * time.Second},
-		ua:       userAgent,
-		cacheDir: cacheDir,
-		tokens:   time.NewTicker(time.Duration(float64(time.Second) / requestsPerSecond)).C,
+		hc:          &http.Client{Timeout: 60 * time.Second},
+		ua:          userAgent,
+		cacheDir:    cacheDir,
+		tokens:      time.NewTicker(time.Duration(float64(time.Second) / requestsPerSecond)).C,
+		maxAttempts: 4,
 	}
+}
+
+// MaxAttempts overrides the retry count on transient 429/5xx/network errors (minimum 1).
+func (c *Client) MaxAttempts(n int) *Client {
+	if n < 1 {
+		n = 1
+	}
+	c.maxAttempts = n
+	return c
+}
+
+// GetCached returns the cached body for key regardless of age, if present on disk.
+func (c *Client) GetCached(key string) ([]byte, error) {
+	return os.ReadFile(filepath.Join(c.cacheDir, key))
 }
 
 // HTTP1 forces HTTP/1.1. Some unofficial endpoints (Google translate) answer Go's
@@ -44,6 +63,11 @@ func (c *Client) HTTP1() *Client {
 // Get returns the body for url, served from cache/<key> when younger than maxAge.
 // 404 responses are cached too, so missing resources are not re-requested every run.
 func (c *Client) Get(ctx context.Context, url, key string, maxAge time.Duration) ([]byte, error) {
+	return c.GetWith(ctx, url, key, maxAge, nil)
+}
+
+// GetWith is Get with extra request headers (e.g. Accept for unofficial JSON APIs).
+func (c *Client) GetWith(ctx context.Context, url, key string, maxAge time.Duration, extra http.Header) ([]byte, error) {
 	path := filepath.Join(c.cacheDir, key)
 	if fresh(path, maxAge) {
 		return os.ReadFile(path)
@@ -52,13 +76,17 @@ func (c *Client) Get(ctx context.Context, url, key string, maxAge time.Duration)
 		return nil, ErrNotFound
 	}
 	var lastErr error
-	for attempt := range 4 {
+	attempts := c.maxAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	for attempt := range attempts {
 		if attempt > 0 {
 			if err := sleep(ctx, time.Duration(1<<attempt)*time.Second); err != nil {
 				return nil, err
 			}
 		}
-		resp, err := c.do(ctx, url)
+		resp, err := c.do(ctx, url, extra)
 		if err != nil {
 			lastErr = err
 			continue
@@ -73,7 +101,9 @@ func (c *Client) Get(ctx context.Context, url, key string, maxAge time.Duration)
 		case resp.StatusCode == http.StatusNotFound:
 			_ = write(path+".404", nil)
 			return nil, ErrNotFound
-		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		case resp.StatusCode == http.StatusTooManyRequests:
+			lastErr = fmt.Errorf("GET %s: %w", url, ErrRateLimited)
+		case resp.StatusCode >= 500:
 			lastErr = fmt.Errorf("GET %s: %s", url, resp.Status)
 		default:
 			return nil, fmt.Errorf("GET %s: %s", url, resp.Status)
@@ -88,7 +118,7 @@ func (c *Client) Download(ctx context.Context, url, key string, maxAge time.Dura
 	if fresh(path, maxAge) {
 		return path, nil
 	}
-	resp, err := c.do(ctx, url)
+	resp, err := c.do(ctx, url, nil)
 	if err != nil {
 		return "", err
 	}
@@ -113,7 +143,7 @@ func (c *Client) Download(ctx context.Context, url, key string, maxAge time.Dura
 	return path, os.Rename(path+".part", path)
 }
 
-func (c *Client) do(ctx context.Context, url string) (*http.Response, error) {
+func (c *Client) do(ctx context.Context, url string, extra http.Header) (*http.Response, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -124,6 +154,11 @@ func (c *Client) do(ctx context.Context, url string) (*http.Response, error) {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", c.ua)
+	for k, vs := range extra {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
 	// A download-only client has no timeout; large archives take minutes.
 	hc := c.hc
 	if filepath.Ext(url) == ".zip" {
@@ -131,6 +166,9 @@ func (c *Client) do(ctx context.Context, url string) (*http.Response, error) {
 	}
 	return hc.Do(req)
 }
+
+// CacheDir is the on-disk cache root this client writes to.
+func (c *Client) CacheDir() string { return c.cacheDir }
 
 func fresh(path string, maxAge time.Duration) bool {
 	st, err := os.Stat(path)

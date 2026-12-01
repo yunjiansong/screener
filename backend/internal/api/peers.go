@@ -203,12 +203,12 @@ func (s *Server) peerPrompt(ticker string) map[string]any {
 			"指标": peerMetricsCN(p.M)})
 	}
 	return map[string]any{
-		"范围":      fmt.Sprintf("%s %s，同行 %d 家（都已通过系统 L1 质量筛选，所以是「质量也过关的同行」，不是全行业）", scope, d["group"], d["count"]),
-		"本公司市值排名": d["selfRank"],
-		"本公司":     peerMetricsCN(self.M),
-		"同行中位":    peerMetricsCN(d["median"].(map[string]*float64)),
-		"市值最大的同行": leaders,
-		"用途":      "判断下跌是行业性的（同行也跌）还是公司特有的（比同行多跌），以及估值和质量相对同行的位置",
+		"范围":       fmt.Sprintf("%s %s，不含本公司的其他 %d 家通过 L1 同行", scope, d["group"], d["count"]),
+		"本公司市值排名":  d["selfRank"],
+		"本公司":      peerMetricsCN(self.M),
+		"其他同行中位":   peerMetricsCN(d["median"].(map[string]*float64)),
+		"市值最大的同行":  leaders,
+		"用途":       "对比同行跌幅、质量与估值，判断是板块集体承压还是公司自身掉队",
 	}
 }
 

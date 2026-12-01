@@ -79,9 +79,9 @@ var digestTmpl = template.Must(template.New("d").Funcs(template.FuncMap{
 }).Parse(`<!doctype html><html><body style="margin:0;background:#f5f5f2;font-family:-apple-system,'PingFang SC','Helvetica Neue',sans-serif;color:#1d1c1a;">
 <div style="max-width:640px;margin:0 auto;padding:24px 16px;">
 <div style="font-size:18px;font-weight:650;margin-bottom:4px;">观察列表提醒</div>
-<div style="font-size:12px;color:#97948d;margin-bottom:16px;">{{.At.Format "2006-01-02 15:04"}} · {{len .Items}} 家公司触发 · 提醒只是线索，是否行动由你判断</div>
+<div style="font-size:12px;color:#97948d;margin-bottom:16px;">{{.At.Format "2006-01-02 15:04"}} · {{len .Items}} 家公司触发</div>
 {{range .Items}}
-<div style="background:#fff;border:1px solid #e6e4df;border-radius:12px;padding:16px 18px;margin-bottom:12px;">
+<div style="background:#fff;border:1px solid #e6e4df;border-radius:6px;padding:16px 18px;margin-bottom:12px;">
   <div style="display:flex;justify-content:space-between;align-items:baseline;">
     <div><a href="{{$.BaseURL}}/#/c/{{.Ticker}}" style="font-size:16px;font-weight:650;color:#2a62c9;text-decoration:none;">{{.Ticker}}</a>
     <span style="color:#6f6c66;font-size:13px;margin-left:6px;">{{.Name}}</span></div>
@@ -90,11 +90,11 @@ var digestTmpl = template.Must(template.New("d").Funcs(template.FuncMap{
   {{range .Fired}}<li><b>{{.Label}}</b>：{{.Text}}</li>{{end}}
   </ul>
   <div style="font-size:12px;color:#6f6c66;border-top:1px solid #efede9;padding-top:8px;">
-    现价 ${{printf "%.2f" .Snap.Price}}（{{.Snap.AsOf}}，单日 {{pct .Snap.DayChange}}）· 较5年高点 {{pctv .Snap.Drawdown}} · FCF 收益率 {{pct .Snap.FCFYield}} · 估值分位 {{pct .Snap.Percentile}} · 上行 {{pct .Snap.Upside}}
+    现价 ${{printf "%.2f" .Snap.Price}}（{{.Snap.AsOf}}，单日 {{pct .Snap.DayChange}}）· 较 5 年高点 {{pctv .Snap.Drawdown}} · FCF 收益率 {{pct .Snap.FCFYield}} · 估值分位 {{pct .Snap.Percentile}} · 上行 {{pct .Snap.Upside}}
   </div>
 </div>
 {{end}}
-<div style="font-size:11px;color:#a9a69f;">基本面数据来自最近一次全市场筛选（{{if .Items}}{{(index .Items 0).Snap.Basis}}{{end}}），价格来自 Yahoo（非官方接口）。在网页的「提醒设置」里可以调整阈值或关闭提醒。</div>
+<div style="font-size:11px;color:#a9a69f;">基本面口径：最近一次筛选（{{if .Items}}{{(index .Items 0).Snap.Basis}}{{end}}）。可在「提醒设置」调整规则。</div>
 </div></body></html>`))
 
 func (d Digest) Subject() string {

@@ -18,7 +18,7 @@ export function useProfile(ticker: string) {
   return { profile: p, error };
 }
 
-const loadingText = "正在从 SEC 年报、维基百科获取…（首次查看约 10–30 秒，之后走缓存）";
+const loadingText = "正在拉取 SEC 年报与维基百科…（首次 10–30 秒，之后走缓存）";
 
 // Overview: what the company does (translated business section of the latest annual
 // report, plus a Chinese Wikipedia intro) and where revenue comes from.
@@ -43,9 +43,10 @@ export function CompanyProfile({ profile, error, fx, defaultOpen = false }: { pr
   const partErrors = (profile.errors ?? []).filter((e) => !e.startsWith("新闻"));
   return (
     <div className="card">
-      {head(ov ? `${ov.form} 业务章节 · 默认折叠` : "")}
+      {head(ov ? `${ov.form} 业务章节${defaultOpen ? "" : " · 默认折叠"}` : "")}
       <div className="profile">
         <p className="summary">{profile.summary || "没有找到业务简介。"}</p>
+        {profile.background && <Background b={profile.background} />}
         {open && (
           <>
             {wiki && !profile.summary.startsWith(wiki.text.slice(0, 20)) && (
@@ -93,15 +94,47 @@ export function CompanyProfile({ profile, error, fx, defaultOpen = false }: { pr
                       </div>
                     ))}
                   </div>
-                  {b.overlap && <p className="small muted">年报的分项里含小计（如"美洲"与"美国"），这里只保留互不重叠的前 3 项，其余并入"其他"。</p>}
+                  {b.overlap && <p className="small muted">年报分项含重叠小计，仅保留互不重叠的前 3 项，其余并入「其他」。</p>}
                 </>
               ) : (
-                <p className="muted small">{rv ? "年报 XBRL 没有按分部 / 产品 / 地区拆分收入。" : "没有取到收入拆分。"}</p>
+                <p className="muted small">{rv ? "年报 XBRL 未按分部/产品/地区拆收入。" : "无收入拆分数据。"}</p>
               )}
             </div>
             {partErrors.length > 0 && <p className="small muted">部分内容未取到：{partErrors.join("；")}</p>}
           </>
         )}
+      </div>
+    </div>
+  );
+}
+
+// Background: key facts and a few paragraphs from Wikipedia, sourced and kept short.
+function Background({ b }: { b: NonNullable<Profile["background"]> }) {
+  const [original, setOriginal] = useState(false);
+  const facts = b.facts ?? [];
+  return (
+    <div className="bg">
+      <b className="bg-title">公司背景</b>
+      {facts.length > 0 && (
+        <dl className="bg-facts">
+          {facts.map((f) => (
+            <div key={f.label}>
+              <dt>{f.label}</dt>
+              <dd>{f.value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {b.text && (original ? b.original : b.text).split("\n").map((para, i) => <p key={i}>{para}</p>)}
+      <div className="row-links small muted">
+        <span>
+          来源：
+          {b.url && <a href={b.url} target="_blank" rel="noreferrer">英文维基百科</a>}
+          {b.url && b.translated && "（机器翻译）"}
+          {b.url && facts.length > 0 && " · "}
+          {facts.length > 0 && <a href={b.factsUrl} target="_blank" rel="noreferrer">Wikidata</a>}
+        </span>
+        {b.translated && <button className="link" onClick={() => setOriginal(!original)}>{original ? "看中文" : "看英文原文"}</button>}
       </div>
     </div>
   );
@@ -126,8 +159,8 @@ export function News({ profile, error }: { profile: Profile | null; error: strin
         <strong>近期新闻</strong>
         <div>
           <span>
-            近 60 天{profile ? ` · 已过滤 ${profile.newsHidden} 条低质量来源` : ""}
-            {profile?.newsLang === "en" ? " · 中文报道太少，标题译自英文" : ""}
+            近 60 天{profile ? ` · 过滤 ${profile.newsHidden} 条噪声` : ""}
+            {profile?.newsLang === "en" ? " · 译自英文" : ""}
           </span>
           <div className="seg small-seg" role="radiogroup" aria-label="新闻筛选" title="有价格反应：新闻后首个交易日涨跌幅绝对值 ≥5%">
             {([["all", "全部"], ["move", "有价格反应"]] as const).map(([k, l]) => (

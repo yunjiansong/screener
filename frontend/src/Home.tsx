@@ -14,6 +14,7 @@ import {
   engineOrder,
   engineShort,
   hintLabel,
+  humanFailReason,
   looksAnomalous,
   money,
   pct,
@@ -40,21 +41,21 @@ export interface Tab {
 }
 
 export const tabs: Tab[] = [
-  { minStage: 0, label: "有财报数据", short: "有财报", desc: "所有有财报数据的公司，可搜索看它卡在哪一层", count: (f) => f.withFundamentals },
-  { minStage: 1, label: "L1 质量", short: "L1 质量", desc: "基本面硬：FCF 持续为正、利润率达标、负债可控", count: (f) => f.quality },
-  { minStage: 2, label: "L2 价格错位", short: "L2 错位", desc: "跌得多、估值低、基本面没坏", count: (f) => f.dislocation },
-  { minStage: 3, label: "L3 凸性 · 候选", short: "L3 候选", desc: "三层全部通过：质量硬、价格错位、上下行不对称", count: (f) => f.convexity },
+  { minStage: 0, label: "全市场财报池", short: "全市场", desc: "全部具备 SEC 年度现金流数据的美股运营公司，可检索任意公司停在哪一层及具体差距", count: (f) => f.withFundamentals },
+  { minStage: 1, label: "L1 经营质量", short: "L1 质量", desc: "至少 5 年财报 · 近 5 年 ≥4 年自由现金流为正 · 利润率与资本回报达标 · 净负债可控", count: (f) => f.quality },
+  { minStage: 2, label: "L2 估值错位", short: "L2 错位", desc: "股价较 5 年高点回撤 ≥30% · P/FCF 处于自身历史 30% 低分位内 · 近三年现金流与收入未明显恶化", count: (f) => f.dislocation },
+  { minStage: 3, label: "L3 凸性候选", short: "L3 候选", desc: "假设估值回归历史中位数的上行空间 ≥40%，且上行修复幅度至少是极端压力跌幅的 2 倍（赔率 ≥2x）", count: (f) => f.convexity },
 ];
 
 // ---------- AI conclusion per row ----------
 
 const lean: Record<Stance, { label: string; cls: string }> = {
-  mispriced: { label: "偏错杀", cls: "good" },
-  trap: { label: "偏恶化", cls: "bad" },
-  unclear: { label: "看不清", cls: "muted" },
+  mispriced: { label: "倾向错杀", cls: "good" },
+  trap: { label: "警惕陷阱", cls: "bad" },
+  unclear: { label: "尚难定论", cls: "muted" },
   fair: { label: "定价合理", cls: "muted" },
 };
-const stepText = { xpulse: "搜索 X", diagnosis: "模型诊断", rollup: "综合各模型", skill: "Skill 分析" } as const;
+const stepText = { xpulse: "X 舆情", diagnosis: "AI 诊断", rollup: "综合汇总", skill: "模板分析" } as const;
 
 export interface AIView {
   state: "none" | "queued" | "running" | "done";
@@ -71,20 +72,20 @@ export function aiView(r: Summary, status: AIStatus | null): AIView {
   const active = Object.values(status?.active ?? {}).find((j) => j?.ticker === r.ticker);
   if ((bc && bc.step !== "waiting" && bc.step !== "done") || active) {
     const step = (bc?.step ?? active?.kind) as keyof typeof stepText;
-    return { state: "running", label: "诊断中", cls: "run", sub: stepText[step] ?? "", title: "AI 正在处理这家公司", disagree: false };
+    return { state: "running", label: "诊断中", cls: "run", sub: stepText[step] ?? "", title: "正在运行 AI 诊断", disagree: false };
   }
-  if (bc?.step === "waiting") return { state: "queued", label: "排队", cls: "queued", sub: "", title: "在 AI 批量诊断的队列里", disagree: false };
+  if (bc?.step === "waiting") return { state: "queued", label: "排队中", cls: "queued", sub: "", title: "在批量诊断队列中", disagree: false };
   const per = engineOrder.filter((e) => r.ai?.engines?.[e]).map((e) => [e, r.ai!.engines![e]!] as const);
-  if (!r.ai || (!r.ai.rollup && per.length === 0)) return { state: "none", label: "—", cls: "muted", sub: "", title: "还没有 AI 诊断", disagree: false };
+  if (!r.ai || (!r.ai.rollup && per.length === 0)) return { state: "none", label: "—", cls: "muted", sub: "", title: "暂无诊断记录", disagree: false };
   const count: Record<string, number> = {};
   per.forEach(([, v]) => (count[v.stance] = (count[v.stance] ?? 0) + 1));
   const top = Object.entries(count).sort((a, b) => b[1] - a[1])[0]?.[0] as Stance | undefined;
   const stance = (r.ai.rollup?.stance ?? top)!;
   const agree = per.filter(([, v]) => v.stance === stance).length;
   const disagree = Object.keys(count).length > 1;
-  const sub = per.length ? `${agree}/${per.length} ${disagree ? "分歧" : "一致"}` : "综合";
+  const sub = per.length ? `${agree}/${per.length} ${disagree ? "分歧" : "一致"}` : "汇总";
   const title = [
-    r.ai.rollup ? `已综合各模型 · 综合：${stanceLabel[r.ai.rollup.stance]}（信心 ${r.ai.rollup.confidence}/5）${r.ai.rollup.summary}` : "",
+    r.ai.rollup ? `综合：${stanceLabel[r.ai.rollup.stance]}（信心 ${r.ai.rollup.confidence}/5）${r.ai.rollup.summary}` : "",
     ...per.map(([e, v]) => `${engineShort[e as EngineName]}：${stanceLabel[v.stance]}（${v.confidence}/5）${v.summary}`),
     r.ai.xpulse != null ? `X 情绪分 ${r.ai.xpulse > 0 ? "+" : ""}${r.ai.xpulse}（-5…+5）` : "",
   ].filter(Boolean).join("\n");
@@ -97,9 +98,9 @@ export function aiView(r: Summary, status: AIStatus | null): AIView {
 export function conflict(r: Summary, v: AIView): string | null {
   if (r.stage < 3 || v.state !== "done" || !v.stance) return null;
   const internal = (r.hints ?? []).some((h) => h.kind === "internal");
-  if (v.stance === "trap") return "系统把它筛为候选（价格错杀），AI 却倾向「基本面在恶化」：先看 AI 的看空理由";
-  if (v.stance === "unclear" && !internal) return "系统线索只有价值背离 / 外部因素，AI 却看不清：系统可能漏掉了内部问题";
-  if (v.disagree) return "各 AI 模型的结论不一致：打开详情页对比分歧点";
+  if (v.stance === "trap") return "量化规则放行，但 AI 警告存在价值陷阱风险，建议先看空头依据";
+  if (v.stance === "unclear" && !internal) return "财务指标未见红灯，但 AI 提示存在财报外的定性隐忧";
+  if (v.disagree) return "不同模型对这门生意的定性出现分歧，点进详情比对核心论据";
   return null;
 }
 
@@ -124,26 +125,26 @@ export function TodoCards({ home, earnings, items, focus, onFocus }: {
     xs.slice(0, max).map(fmt).join(" · ") + (xs.length > max ? ` 等 ${xs.length} 家` : "");
   const cards: { kind: Focus["kind"]; title: string; n: number | null; sub: string; tone: string; tip: string }[] = [
     {
-      kind: "falsified", title: "证伪条件触发", tone: "red", n: home ? home.falsified.length : null,
-      sub: !home ? "加载中…" : home.falsified.length ? list(home.falsified, 2, (x) => `${x.ticker} · ${x.text}`) : "没有触发 · 在详情页「我的判断」添加可量化的证伪条件",
-      tip: "你在详情页写下的量化证伪条件（如「毛利率低于 55%」），被最新财报或股价击中",
+      kind: "falsified", title: "证伪触发", tone: "red", n: home ? home.falsified.length : null,
+      sub: !home ? "核对中…" : home.falsified.length ? list(home.falsified, 2, (x) => `${x.ticker} · ${x.text}`) : "所设量化红线均未触发",
+      tip: "在详情页设定的量化证伪阈值（如毛利率下限）已被最新财报或股价触发",
     },
     {
-      kind: "review", title: "到期复查", tone: "yellow", n: home ? home.review.length : null,
-      sub: !home ? "加载中…" : home.review.length ? list(home.review, 3, (x) => `${x.ticker} · ${x.text}`) : "没有到期的复查",
-      tip: "你设的下次复查日期已到：重读判断，看证伪条件是否出现",
+      kind: "review", title: "到期复盘", tone: "yellow", n: home ? home.review.length : null,
+      sub: !home ? "核对中…" : home.review.length ? list(home.review, 3, (x) => `${x.ticker} · ${x.text}`) : "近期无到期复盘项",
+      tip: "已到达设定的定期复盘日期，可对照保存判断时的快照数据检视逻辑",
     },
     {
       kind: "new", title: "新进候选", tone: "blue", n: home ? home.newIn.length : null,
-      sub: !home ? "加载中…" : home.baseline
-        ? `${home.newIn.length ? list(home.newIn, 3, (x) => x.ticker) + " 新进" : "没有新进"} · 移出 ${home.removed.length} 家${home.removed.length ? `（${list(home.removed, 3, (x) => x.ticker)}）` : ""}`
-        : "历史批次的候选都相同，没有变化",
-      tip: home?.baseline ? `对比 ${new Date(home.baseline.startedAt).toLocaleString()} 的筛选（最近一次候选名单不同的批次）` : "",
+      sub: !home ? "对比中…" : home.baseline
+        ? `${home.newIn.length ? list(home.newIn, 3, (x) => x.ticker) + " 新入选" : "无新进"} · 移出 ${home.removed.length} 家${home.removed.length ? `（${list(home.removed, 3, (x) => x.ticker)}）` : ""}`
+        : "与上一批候选名单一致",
+      tip: home?.baseline ? `对比 ${new Date(home.baseline.startedAt).toLocaleString()} 的历史筛选批次` : "",
     },
     {
-      kind: "earnings", title: "14 天内财报", tone: "grey", n: earnings ? soon.length : null,
-      sub: !earnings ? "正在获取财报日期…" : soon.length ? list(soon.map((s) => ({ ticker: s.ticker, text: md(earnings[s.ticker].date) })), 4, (x) => `${x.ticker} ${x.text}`) : "未来两周没有候选公司发财报",
-      tip: "日期来自 Nasdaq（Zacks 预估或公司确认），取不到时按 SEC 过去的业绩公告日推算",
+      kind: "earnings", title: "近期财报", tone: "grey", n: earnings ? soon.length : null,
+      sub: !earnings ? "查询排期中…" : soon.length ? list(soon.map((s) => ({ ticker: s.ticker, text: md(earnings[s.ticker].date) })), 4, (x) => `${x.ticker} ${x.text}`) : "未来 14 天无候选披露财报",
+      tip: "未来 14 天内披露业绩的候选公司（来自 Nasdaq 排期或 SEC 往期公告推算）",
     },
   ];
   return (
@@ -205,7 +206,7 @@ export function IndustryBar({ rows, focus, onFocus }: { rows: Summary[]; focus: 
         const on = focus?.kind === "industry" && focus.value === k;
         return (
           <button key={k} className={`ind-btn ${on ? "on" : ""} ${n >= 3 ? "many" : ""}`} aria-pressed={on}
-            title={n >= 3 ? "同一行业多家同时入选：可能是行业性的系统下跌（外部因素）" : undefined}
+            title={n >= 3 ? "同行业多家入选，留意板块普跌" : undefined}
             onClick={() => onFocus(on ? null : { kind: "industry", label: k, value: k })}>
             {k} {n}
           </button>
@@ -257,10 +258,10 @@ export function Row({ r, onOpen, selected, onSelect, home, earnings, ai }: {
         <span style={{ width: 44, textAlign: "right" }}>{pct(r.drawdown)}</span>
       </div>
       <div className="r" style={r.fcfYield != null && r.fcfYield > 1 ? { color: "var(--warn-ink)" } : undefined}>{pct(r.fcfYield, 1)}</div>
-      <div className="r">{pct(r.percentile)}</div>
-      <div className="r cvx" title={r.upside != null ? `上行 ${pct(r.upside)} / 下行 ${pct(r.downside)}；凸性 = 上行 ÷ |下行|` : undefined}>
+      <div className="r" title={r.percentile != null ? `比自身过去 ${Math.round((1 - r.percentile) * 100)}% 的时间更便宜` : undefined}>{pct(r.percentile)}</div>
+      <div className="r cvx" title={r.upside != null ? `估值修复上行 +${pct(r.upside)} / 压力下行 ${pct(r.downside)}；赔率 = 上行 ÷ |下行|` : undefined}>
         <b>{r.convexity == null ? "—" : `${r.convexity.toFixed(1)}x`}</b>
-        {r.upside != null && <small>{defaultDown ? `上行 ${pct(r.upside)}` : `${pct(r.upside)} / ${pct(r.downside)}`}</small>}
+        {r.upside != null && <small>{defaultDown ? `↑${pct(r.upside)}` : `↑${pct(r.upside)} · ↓${pct(Math.abs(r.downside ?? 0))}`}</small>}
       </div>
       <div className="r" style={{ fontWeight: 600, color: q >= 90 ? "var(--good-ink)" : q < 60 ? "var(--warn-ink)" : undefined }}>{q.toFixed(0)}</div>
       <div className="clues">
@@ -271,16 +272,16 @@ export function Row({ r, onOpen, selected, onSelect, home, earnings, ai }: {
             </span>
           ))
         ) : (
-          <div className="stuck">
+          <div className="stuck" title={`未通过项：L${r.stage + 1} ${r.failedCheck}`}>
             <div className="dots" aria-hidden>
               {[1, 2, 3].map((n) => (
                 <i key={n} className={n <= r.stage ? "pass" : n === r.stage + 1 ? "fail" : ""} />
               ))}
             </div>
-            <span>卡在 L{r.stage + 1} · {r.failedCheck}</span>
+            <span>止步 L{r.stage + 1} · {humanFailReason(r.failedCheck)}</span>
           </div>
         )}
-        {anomaly && <span className="chip warn" title="市值 < $50M、凸性 > 100x 或 FCF 收益率 > 100%，通常是数据问题">数据待核</span>}
+        {anomaly && <span className="chip warn" title="市值 < $50M、赔率 > 100x 或现金流回报 > 100%，多半存在口径失真，请核查原始财报">口径存疑</span>}
       </div>
       <div className={`aicell ${ai.cls}`} title={ai.title}>
         <b>{ai.label}</b>
@@ -304,11 +305,11 @@ export function Row({ r, onOpen, selected, onSelect, home, earnings, ai }: {
 }
 
 function VerdictCell({ j, home, isCand }: { j?: Judgement; home?: HomeData["rows"][number]; isCand: boolean }) {
-  if (home?.falsified?.length) return <span className="vchip v-falsified" title={home.falsified.map((h) => h.text).join("\n")}>证伪触发</span>;
-  if (home?.reviewDue) return <span className="vchip v-review" title={`复查日 ${home.reviewDue}`}>复查到期</span>;
+  if (home?.falsified?.length) return <span className="vchip v-falsified" title={home.falsified.map((h) => h.text).join("\n")}>触及红线</span>;
+  if (home?.reviewDue) return <span className="vchip v-review" title={`复审日 ${home.reviewDue}`}>到期复审</span>;
   if (j?.verdict) return <span className={`vchip v-${j.verdict}`}>{verdictLabel[j.verdict]}</span>;
-  if (j) return <span className="vchip v-note">有笔记</span>;
-  return <span className="muted small">{isCand ? "未判断" : "—"}</span>;
+  if (j) return <span className="vchip v-note">已留笔记</span>;
+  return <span className="muted small">{isCand ? "待审阅" : "—"}</span>;
 }
 
 // ---------- bulk actions ----------
@@ -351,9 +352,9 @@ export function BulkBar({ selected, items, onClear, onDone }: {
     setBusy(true);
     try {
       await aiApi.batch({ tickers: rows.map((r) => r.ticker), engines: ["codex", "agy"], xpulse: false, rollup: true });
-      onDone(`已排队 AI 诊断：${rows.map((r) => r.ticker).join("、")}（ChatGPT + Gemini，完成后综合）`);
+      onDone(`已加入批量诊断：${rows.map((r) => r.ticker).join("、")}（ChatGPT + Gemini，完成后汇总）`);
     } catch (e) {
-      onDone(`AI 诊断没有开始：${(e as Error).message}`);
+      onDone(`批量诊断未启动：${(e as Error).message}`);
     } finally {
       setBusy(false);
     }
@@ -363,8 +364,8 @@ export function BulkBar({ selected, items, onClear, onDone }: {
       <span>已选 <b>{rows.length}</b> 家</span>
       <i className="sep" />
       <button disabled={busy} onClick={() => run("已加入观察", (r) => alertsApi.watch(r.cik, r.ticker))}>加入观察</button>
-      <button disabled={busy} onClick={() => run("已标为排除", reject)}>排除</button>
-      <button className="primary" disabled={busy} onClick={rediagnose} title="用 ChatGPT + Gemini 重新诊断并综合（不用 Claude、不搜 X）">重新 AI 诊断</button>
+      <button disabled={busy} onClick={() => run("已排除", reject)}>排除</button>
+      <button className="primary" disabled={busy} onClick={rediagnose} title="ChatGPT + Gemini 诊断并汇总">重新诊断</button>
       <button className="ghost" disabled={busy} onClick={onClear}>取消</button>
     </div>
   );

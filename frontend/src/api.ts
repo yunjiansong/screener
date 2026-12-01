@@ -227,6 +227,58 @@ export interface AttentionSeries {
   note?: string;
 }
 
+/** Institutional ownership (Sticky Ownership) — display only, from Nasdaq 13F summary. */
+export interface PositionMove {
+  holders: number;
+  shares: number;
+}
+
+export interface HoldingsStability {
+  score: number;
+  label: "高" | "中" | "低" | string;
+  stickyShare: number;
+  churn: number;
+  netHolders: number;
+  shareTurnover: number;
+  note: string;
+}
+
+export interface HoldingsPoint {
+  asOf: string;
+  ownership: number;
+  holders: number;
+  stickyShare?: number;
+  score?: number;
+}
+
+export interface Holder {
+  name: string;
+  date: string;
+  shares: number;
+  changePct?: number | null;
+  valueUsd?: number;
+  shareOf?: number;
+}
+
+export interface Holdings {
+  source: string;
+  url: string;
+  asOf: string;
+  ownership: number;
+  holders: number;
+  sharesHeld?: number;
+  valueUsd?: number;
+  increased: PositionMove;
+  decreased: PositionMove;
+  held: PositionMove;
+  new: PositionMove;
+  soldOut: PositionMove;
+  stability: HoldingsStability;
+  history?: HoldingsPoint[] | null;
+  top?: Holder[] | null;
+  note?: string;
+}
+
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) throw new Error((await res.text()) || res.statusText);
   return res.json() as Promise<T>;
@@ -255,27 +307,128 @@ export const api = {
   home: () => fetch("/api/home").then((r) => json<HomeData>(r)),
   earnings: () => fetch("/api/earnings").then((r) => json<Record<string, EarningsDate>>(r)),
   falsifyMetrics: () => fetch("/api/falsify/metrics").then((r) => json<MetricDef[]>(r)),
+  refreshCompany: (ticker: string) =>
+    fetch(`/api/companies/${encodeURIComponent(ticker)}/refresh`, { method: "POST" }).then((r) =>
+      json<{ evaluation: Evaluation; source: string; warning: string; checkedAt: string }>(r),
+    ),
   // Foreign filers: the latest four quarters from Yahoo, re-evaluated into the latest run.
   refreshQuarterly: (ticker: string) =>
     fetch(`/api/companies/${encodeURIComponent(ticker)}/quarterly`, { method: "POST" }).then((r) =>
       json<{ end: string; stage: number; prevStage: number }>(r),
     ),
-  // The latest Yahoo price, re-evaluated into the latest run (financials unchanged).
+  // The latest price (Yahoo, with Nasdaq quote fallback on 429), re-evaluated into the latest run.
   refreshPrice: (ticker: string) =>
     fetch(`/api/companies/${encodeURIComponent(ticker)}/price`, { method: "POST" }).then((r) =>
-      json<{ price?: number; prevPrice?: number; stage: number; prevStage: number }>(r),
+      json<{ price?: number; prevPrice?: number; stage: number; prevStage: number; source?: string }>(r),
     ),
 };
+
+// Simple moving averages of daily closes (backend/internal/trend). Daily periods are trading
+// sessions; weekly periods are completed Mon–Sun weeks closed on their last trading day.
+export interface SmaPoint {
+  date: string;
+  close: number;
+  sma: Record<string, number | null>; // keyed by period, null = fewer bars than the period
+}
+
+export interface SmaCompare {
+  period: number;
+  have: number; // bars available
+  date?: string;
+  close?: number;
+  sma: number | null;
+  deviation: number | null; // close / sma - 1, same bar
+}
+
+export interface SmaSeries {
+  unit: "day" | "week";
+  points: SmaPoint[];
+  compare: SmaCompare[];
+  dropped?: string; // daily: today's unsettled date; weekly: Monday of the running week
+}
+
+export interface SmaData {
+  currency: string;
+  daily: SmaSeries;
+  weekly: SmaSeries;
+}
+
+export const fetchSma = (ticker: string) =>
+  fetch(`/api/companies/${encodeURIComponent(ticker)}/sma`).then((r) => json<SmaData>(r));
 
 export const verdicts: Verdict[] = ["external", "internal", "unsure", "watch", "reject"];
 
 export const verdictLabel: Record<Verdict, string> = {
-  external: "外部原因·错杀",
-  internal: "内部恶化",
-  unsure: "说不清",
-  watch: "加入观察",
+  external: "外部错杀",
+  internal: "基本面恶化",
+  unsure: "暂难定论",
+  watch: "纳入观察",
   reject: "排除",
 };
+
+// Translates internal check keys into natural buy-side Chinese for display on both stored and fresh runs.
+const checkTitleMap: Record<string, string> = {
+  "年报数据年数": "上市财报历史",
+  "数据新鲜度": "最新财报时效",
+  "近5年FCF为正": "近 5 年现金流造血",
+  "FCF利润率(中位)": "自由现金流利润率（5 年常态）",
+  "营业利润率(中位)": "营业利润率（5 年常态）",
+  "收入5年复合增速": "近 5 年营收复合增速",
+  "净债务/平均FCF": "净负债偿还周期（净债 ÷ 年均 FCF）",
+  "质量分": "生意质地评分",
+  "行业适用": "商业模式适用性",
+  "估值数据": "行情与市值数据",
+  "市值": "市值规模",
+  "较5年高点回撤": "距 5 年高点回撤",
+  "P/FCF 历史分位": "自身估值历史分位",
+  "正常化FCF收益率": "常态现金流回报率",
+  "基本面未坏: FCF": "近 3 年现金流稳健度",
+  "基本面未坏: 最新年FCF": "最新一期现金流成色",
+  "基本面未坏: 收入": "营收规模保持度",
+  "凸性": "赔率测算条件",
+  "上行空间": "估值修复上行空间",
+  "上行空间(估值修复)": "估值修复上行空间",
+  "下行风险(估值不修复且FCF再跌)": "压力情景下行幅度",
+  "凸性(上行÷下行)": "赔率不对称性（上行 ÷ 下行）",
+  "趋势：TTM 毛利率 − 5 年中位": "近期毛利率 vs 5 年常态",
+  "趋势：最近 12 个月 毛利率 − 5 年中位": "近期毛利率 vs 5 年常态",
+  "趋势：TTM 营业利润率 − 5 年中位": "近期营业利润率 vs 5 年常态",
+  "趋势：最近 12 个月 营业利润率 − 5 年中位": "近期营业利润率 vs 5 年常态",
+  "趋势：TTM FCF 利润率 − 5 年中位": "近期现金流利润率 vs 5 年常态",
+  "趋势：最近 12 个月 FCF 利润率 − 5 年中位": "近期现金流利润率 vs 5 年常态",
+  "趋势：最近一年收入增速 vs 5 年年均": "近期营收增速 vs 5 年常态",
+  "预警：利息保障（近 3 期中位）": "安全垫预警：利息保障倍数",
+  "预警：5 年经营现金流 ÷ 净利润": "含金量预警：5 年经营现金流 ÷ 净利",
+  "预警：5 年毛利率中位": "定价权提示：5 年常态毛利率",
+};
+
+const failReasonMap: Record<string, string> = {
+  "年报数据年数": "财报历史不满 5 年",
+  "数据新鲜度": "财报数据久未更新",
+  "近5年FCF为正": "现金流造血不稳定",
+  "FCF利润率(中位)": "现金流利润率偏薄",
+  "营业利润率(中位)": "主业营业利润率偏低",
+  "收入5年复合增速": "长期营收持续萎缩",
+  "净债务/平均FCF": "有息债务负担过重",
+  "质量分": "生意质地总分未过线",
+  "行业适用": "金融或地产（不适用 FCF）",
+  "估值数据": "缺少有效行情或市值",
+  "市值": "市值低于筛选门槛",
+  "较5年高点回撤": "股价回调尚不够深",
+  "P/FCF 历史分位": "估值未跌入历史低位区",
+  "正常化FCF收益率": "现金流回报率不够厚",
+  "基本面未坏: FCF": "近 3 年现金流下台阶",
+  "基本面未坏: 最新年FCF": "近期现金流大幅滑坡",
+  "基本面未坏: 收入": "近期营收明显缩水",
+  "凸性": "估值历史不满 3 年",
+  "上行空间": "估值修复空间不足",
+  "上行空间(估值修复)": "估值修复空间不足",
+  "下行风险(估值不修复且FCF再跌)": "极端压力下回撤过大",
+  "凸性(上行÷下行)": "赔率还不够划算",
+};
+
+export const humanCheckName = (name: string) => checkTitleMap[name] ?? name;
+export const humanFailReason = (name: string) => failReasonMap[name] ?? checkTitleMap[name] ?? name;
 
 export const pct = (v: number | null | undefined, digits = 0) =>
   v == null ? "—" : `${(v * 100).toFixed(digits)}%`;
@@ -297,7 +450,7 @@ export function money(v: number | null | undefined, currency = "USD", fx?: numbe
   return `${compact(v)}${label || "（币种未知）"}`;
 }
 
-export const hintLabel = { external: "外部因素", internal: "内部恶化", positive: "价值背离" } as const;
+export const hintLabel = { external: "外部扰动", internal: "基本面预警", positive: "价跌绩增" } as const;
 
 // Values this extreme are almost always a data problem (unit, ADR ratio, missing capex).
 export const looksAnomalous = (s: Pick<Summary, "marketCap" | "convexity" | "fcfYield">) =>
@@ -331,7 +484,10 @@ export interface NewsItem {
 export interface Profile {
   overview: { text: string; original: string; translated: boolean; form: string; filedAt: string; url: string } | null;
   wiki: { title: string; text: string; url: string } | null;
+  // Wikidata facts + the English Wikipedia lead (machine translated)
+  background: { facts: { label: string; value: string }[] | null; text: string; original: string; translated: boolean; url: string; factsUrl: string } | null;
   attention: { series: AttentionSeries[] | null } | null;
+  holdings: Holdings | null;
   revenue: { periodEnd: string; currency: string; total: number; breakdowns: Breakdown[] | null; form: string; url: string } | null;
   news: NewsItem[] | null;
   newsLang: "zh" | "en" | "";
@@ -440,7 +596,19 @@ export type Stance = "mispriced" | "fair" | "trap" | "unclear";
 export type AIKind = "diagnosis" | "rollup" | "xpulse";
 export type EngineName = "codex" | "claude" | "agy" | "grok";
 
+export interface Moat {
+  name: string;
+  mechanism: string;
+  status: "strengthening" | "stable" | "weakening" | "unknown";
+  evidence: string;
+  weaken: string;
+  strengthen: string;
+  watch: string;
+}
+
 export interface DiagnosisResult {
+  moats?: Moat[]; // Older stored diagnoses predate the moat schema.
+
   stance: Stance;
   confidence: number;
   summary: string;
@@ -551,7 +719,7 @@ export interface AIStatus {
   settings: AISettings;
   engines: EngineStatus[];
   queue: number;
-  active: Partial<Record<EngineName, { ticker: string; kind: AIKind; trigger: string }>>;
+  active: Record<string, { ticker: string; kind: AIKind; trigger: string; engine: EngineName }>;
   today: number;
   batch: BatchStatus | null;
 }
@@ -691,10 +859,10 @@ export const valueApi = {
 
 export type IncludeKey = "screen" | "judgement" | "lastAI" | "xpulse";
 export const includeLabel: Record<IncludeKey, { label: string; tip: string }> = {
-  screen: { label: "系统筛选结论", tip: "通过层数、各项检查、系统线索、目标倍数与上行 / 下行 / 凸性：系统按「凸性错杀」框架得出的判断" },
-  judgement: { label: "我的判断", tip: "你在右栏写的结论、担忧、理由和证伪条件" },
-  lastAI: { label: "上次 AI 诊断", tip: "最近一次内置诊断的结论、信心和一句话" },
-  xpulse: { label: "X 舆情", tip: "最近 10 天内 Grok 搜索的 X 观点汇总" },
+  screen: { label: "筛选结果", tip: "通过层数、检查项、系统线索及上下行/凸性" },
+  judgement: { label: "我的判断", tip: "右栏的结论、担忧、理由与证伪条件" },
+  lastAI: { label: "上次 AI 诊断", tip: "最近一次诊断的结论、信心与摘要" },
+  xpulse: { label: "X 舆情", tip: "近 10 天内 Grok 搜到的 X 观点汇总" },
 };
 
 export interface Skill {

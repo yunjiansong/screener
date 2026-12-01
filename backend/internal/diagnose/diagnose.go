@@ -71,8 +71,7 @@ type job struct {
 	done    chan error
 }
 
-// Each engine has its own queue and worker, so different CLIs run side by side while each
-// one only ever runs a single job at a time.
+// Engines have independent queues; Codex uses three workers for batch throughput.
 type Runner struct {
 	st     *store.Store
 	cfg    config.Config
@@ -82,7 +81,7 @@ type Runner struct {
 	queues map[string]chan job
 	mu     sync.Mutex
 	queued map[string]job  // key cik/kind/engine → job waiting or running
-	active map[string]*job // engine → running job
+	active map[string]*job // job key → running job
 	batch  *BatchStatus
 	// settings overrides the stored settings (tests).
 	settings func() Settings
@@ -207,7 +206,7 @@ func (r *Runner) Pending(cik int) []PendingJob {
 		if j.CIK != cik {
 			continue
 		}
-		a := r.active[j.Engine]
+		a := r.active[keyOf(j)]
 		out = append(out, PendingJob{j.Kind, j.Engine, a != nil && keyOf(*a) == keyOf(j), j.SkillID})
 	}
 	order := func(k string) int { return slices.Index(slices.Concat(Kinds, []string{"skill"}), k) }
@@ -263,10 +262,16 @@ func dayStart() string {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location()).UTC().Format(time.RFC3339)
 }
 
-// Loop starts one worker per engine and, every 15 minutes, queues scheduled diagnoses.
+// Loop starts three Codex workers, one per other engine, and schedules watchlist checks.
 func (r *Runner) Loop(ctx context.Context) {
 	for _, e := range Engines {
-		go r.worker(ctx, e)
+		workers := 1
+		if e == "codex" {
+			workers = 3
+		}
+		for i := 0; i < workers; i++ {
+			go r.worker(ctx, e)
+		}
 	}
 	tick := time.NewTicker(15 * time.Minute)
 	defer tick.Stop()
@@ -321,11 +326,11 @@ func (r *Runner) worker(ctx context.Context, engine string) {
 			return
 		case j := <-q:
 			r.mu.Lock()
-			r.active[engine] = &j
+			r.active[keyOf(j)] = &j
 			r.mu.Unlock()
 			err := r.runJob(ctx, j)
 			r.mu.Lock()
-			r.active[engine] = nil
+			delete(r.active, keyOf(j))
 			delete(r.queued, keyOf(j))
 			r.mu.Unlock()
 			if j.done != nil {
@@ -487,6 +492,9 @@ func (r *Runner) diagnose(ctx context.Context, o runOpts, d *store.Diagnosis) (j
 	if err := json.Unmarshal(out.JSON, &res); err != nil || res.Summary == "" {
 		return out.JSON, out.Model, fmt.Errorf("返回结果缺少必要字段")
 	}
+	if err := validateMoats(res.Moats); err != nil {
+        return out.JSON, out.Model, err
+    }
 	return normalizeFalsifiers(out.JSON), out.Model, nil
 }
 

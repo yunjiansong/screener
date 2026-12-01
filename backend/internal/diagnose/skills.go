@@ -48,23 +48,26 @@ func factsBlock(r *Runner, in *inputs, include []string, now time.Time) string {
 	d := buildData(r.cfg.Convexity, in.e, in.p, in.j, in.last, in.pulse, in.live, in.peers, dataOpts{facts: true, include: includeSet(include)})
 	body, _ := json.MarshalIndent(d, "", " ")
 	var extra []string
-	labels := map[string]string{IncludeScreen: "系统筛选结论", IncludeJudgement: "投资者自己的判断", IncludeLastAI: "上次 AI 诊断", IncludeXPulse: "X 舆情汇总"}
+	labels := map[string]string{IncludeScreen: "系统筛选结论", IncludeJudgement: "我的判断", IncludeLastAI: "上次 AI 诊断", IncludeXPulse: "X 舆情汇总"}
 	for _, k := range IncludeKeys {
 		if includeSet(include)[k] {
 			extra = append(extra, labels[k])
 		}
 	}
-	head := fmt.Sprintf("以下是 %s（%s）的数据：SEC 财报、Yahoo 行情、新闻与关注度，以及由这些数据直接计算的指标。今天是 %s。"+
-		"财务金额为报告币种的原始数值，估值金额为美元；比例为小数（0.25 = 25%%）。", in.e.Ticker, in.e.Name, now.Format(time.DateOnly))
+	head := fmt.Sprintf("以下是 %s（%s）的事实数据（SEC 财报、Yahoo 行情、新闻、关注度及指标），日期 %s。"+
+		"财务金额为报告币种原始值，估值金额为美元；比例为小数（0.25 = 25%%）。", in.e.Ticker, in.e.Name, now.Format(time.DateOnly))
 	if len(extra) > 0 {
-		head += "另附带" + strings.Join(extra, "、") + "，这些是观点而不是事实。"
+		head += "另附" + strings.Join(extra, "、") + "（属参考观点，非客观事实）。"
 	}
 	return head + "\n\n<数据>\n" + string(body) + "\n</数据>\n"
 }
 
 func buildSkillPrompt(r *Runner, sk *store.Skill, in *inputs, now time.Time) string {
 	return strings.TrimSpace(sk.Instructions) + "\n\n---\n\n" + factsBlock(r, in, sk.Include, now) +
-		"\n（运行说明：直接根据上面的材料和你已有的知识回答，不要运行命令、读写文件或联网。语言按上面指令的要求，未指定时用简体中文。结果以 Markdown 显示，不支持 LaTeX，公式请用纯文本写。）\n"
+		"\n（写作底线与文风提醒：\n" +
+		"1. 严守事实：财务与估值数字严格取自上方数据，不编造、不联网、不执行命令或读写文件；谈及公开商业常识时自然融入行文，不必每句生硬括号加注。\n" +
+		"2. 拒绝机器腔：开口直奔商业洞察与核心结论！不要在开头写「以下仅基于所给材料 / 不构成投资建议」之类的免责声明，也不要交代「用市值除以股价推算股数」之类的算术草稿过程；倍数保留 1 位小数即可。\n" +
+		"3. 有人味、有专业度：像一位既懂生意又会算细账的资深买方搭档在写深度备忘录，把冰冷的数字还原成生意的冷暖与真实的取舍。默认使用简体中文 Markdown，公式采用易读的纯文本。）\n"
 }
 
 // EnqueueSkill queues a skill run (always a manual trigger). engine "" uses the skill's

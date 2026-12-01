@@ -119,7 +119,7 @@ func run(ctx context.Context, cfg config.Config, extra map[int]bool, say func(st
 			for c := range jobs {
 				// Foreign filers: latest TTM from Yahoo quarterly figures when SEC has only annual data.
 				if len(c.TTM) == 0 && c.Years[len(c.Years)-1].End < now.AddDate(0, 0, -100).Format(time.DateOnly) {
-					if y, err := yahooTTM(ctx, yc, c); err == nil {
+					if y, err := yahooTTM(ctx, yc, c, 3*24*time.Hour); err == nil {
 						c.TTM = []model.Year{*y}
 					}
 				}

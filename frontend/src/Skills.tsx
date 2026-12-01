@@ -28,52 +28,80 @@ const templates: { name: string; skill: SkillInput }[] = [
     name: "护城河与资本配置",
     skill: {
       name: "护城河与资本配置",
-      description: "像长期股东一样看：生意好不好、护城河在变宽还是变窄、管理层怎么花钱",
+      description: "站在五年长线股东视角：拆解生意质地、壁垒深浅与管理层花钱的良心与水平",
       engine: "",
       include: [],
-      instructions: `你是一位只看长期的价值投资者。根据下面的数据分析这家公司：
+      instructions: `假如我们打算买下这家公司的股权并安心持有五年，请你像一位既懂商业本质又会算细账的长线买方合伙人，写一份透彻、诚实的股东备忘录。
 
-1. 生意本身：靠什么赚钱，毛利率、ROIC 和 FCF 转化率说明了什么。
-2. 护城河：属于哪一类（品牌、网络效应、转换成本、成本优势、规模），从数据趋势看在变宽还是变窄，证据是什么。
-3. 资本配置：近几年的 FCF 用在了哪里（回购、分红、并购、再投资），回报如何，是否稀释股东。
-4. 最大的风险：一条最可能让这门生意变差的因素。
-5. 结论：用三句话总结，并给出一个你认为合理的每股价值区间和关键假设。
+开口先用两三句话定调：这到底是一门「坐收过路费的省心好生意」，还是一门「必须时刻奔跑才不掉队的苦生意」？眼下值不值得认真研究？
 
-用 Markdown 输出，每部分一个小标题；引用数据时写出具体数字和期间。`,
+随后按以下脉络展开，把财务数字自然地融进商业逻辑里（不要报菜名，也不要写免责套话）：
+
+### 1. 生意的底色：赚钱顺不顺手？
+从毛利率、ROIC（投入资本回报率）、自由现金流转化率和资本开支轻重里，读出这门生意的真实脾气：它对上下游有没有话语权？赚来的账面利润是真金白银落袋，还是又被迫砸回设备与扩张里去了？
+
+### 2. 护城河深浅：客户为什么不走？
+别贴空泛标签，直说它真正靠哪一两样本事留住客户（品牌溢价、高昂的转换成本、双边网络效应、规模与成本碾压，还是牌照技术）？对照近几年的利润率趋势与同行表现，这道护城河是在变宽，还是正在被蚕食？
+
+### 3. 管理层怎么花钱：把股东当自家人吗？
+复盘过去几年公司赚到的自由现金流都去了哪里：是在低位聪明地回购注销、稳健分红，还是大搞溢价并购？重点算一笔良心账——每年发给管理层和员工的股权激励（SBC）占了多少便宜？所谓的回购是不是只够填期权发行的坑？
+
+### 4. 最让人睡不着觉的一件事
+挑出未来三年最可能从根子上伤到这门生意的一个核心变量（竞争格局、技术替代、主力市场饱和或资产负债隐患），把逻辑链条讲透。
+
+### 5. 长线股东的算盘
+如果站在保守长线买家的立场，给出你心目中合理的每股价值区间与核心假设，并用一句话交代清楚：在什么价格、看到什么信号时值得出手。`,
     },
   },
   {
     name: "空头视角",
     skill: {
       name: "空头视角",
-      description: "假设你在写做空报告：找出数据里最站得住的看空论据",
+      description: "扮演团队里最冷静挑剔的唱反调者，在你动心抄底前把所有潜在硬伤摊在桌面上",
       engine: "",
       include: [],
-      instructions: `假设你是一位做空研究员，要为这家公司写一份做空备忘录。只用下面的数据和你已知的公开信息：
+      instructions: `请你扮演投委会里最冷静、最挑剔的「空头研究员（Devil's Advocate）」。每当团队看到一只跌了很多、看似便宜的股票准备动手时，你的职责就是泼一盆清醒的冷水——帮大家看清它到底为什么这么便宜、是不是一脚踩进去就出不来的价值陷阱。
 
-1. 列出最有力的 3–5 条看空论据，每条附具体数据。
-2. 指出财务数据里可疑或不可持续的地方（例如利润和现金流背离、一次性收益、资本开支不足）。
-3. 说明什么事件会让空头逻辑失效。
-4. 最后给出你对空头论据整体强度的评分（1–5）和一句理由。
+请写一份有理有据、直击要害的做空审视备忘录（只挑真正站得住脚的硬伤，绝不为了唱空而强行凑数）：
 
-用 Markdown 输出。凡是数据里没有、靠记忆的事实，标注「据公开信息」。`,
+### 1. 一针见血的核心空头逻辑
+开头直接亮明：空头眼下最核心的看空剧本是什么？现价的暴跌有多少是基本面恶化已经兑现的结果，而不是市场错杀？
+
+### 2. 三到四条最扎心的基本面硬伤
+结合具体年份与最新 TTM 数字，逐条拆解最难粉饰的问题（例如：营收停滞后经营杠杆反噬导致利润率下台阶、与同行相比明显掉队、核心业务增长见顶、债务到期压力等），把每条风险的传导逻辑讲透。
+
+### 3. 财报与现金流的「卸妆水」检查
+帮投资人挑出报表里容易让人产生幻觉的地方：自由现金流好看是不是靠砍资本开支硬挤出来的？股权激励（SBC）吃掉了多少真实股东回报？应收账款、存货、商誉或账面现金的可动用性有没有隐患？
+
+### 4. 空头的认输条件（反向证伪）
+诚实的空头也知道自己的边界：未来如果财报或业务上出现哪 2–3 个具体信号，说明空头看错了、公司确实挺过了难关？
+
+### 5. 陷阱危险度总评
+给出「价值陷阱危险度（1–5 分，5 分最危险）」及一句干脆利落的忠告：这只票现在该直接拉黑，还是值得放进观察名单等拐点？`,
     },
   },
   {
     name: "市场预期拆解",
     skill: {
       name: "市场预期拆解",
-      description: "现价隐含了什么预期，这些预期合不合理",
+      description: "运用期望投资框架：把现价翻译成市场先生隐含的增长剧本，看清预期差在哪",
       engine: "",
       include: [],
-      instructions: `从「现价隐含了什么」出发分析这家公司：
+      instructions: `好生意不等于好股票，关键看「现价已经计入了什么样的预期」。请你运用迈克尔·莫布森（Michael Mauboussin）的「期望投资」思路，帮我把当前的冷冰冰股价翻译成一笔人人听得懂的生意账。
 
-1. 用数据里的估值倍数、FCF 和反向 DCF，说明当前股价隐含的增长和利润率预期。
-2. 和公司过去 5 年的实际表现、同行对比做比较：市场是更悲观还是更乐观，差在哪里。
-3. 列出两三个能让预期修正的关键变量，各自需要看到什么数据。
-4. 给出悲观 / 基准 / 乐观三种情景下的每股价值，写清假设。
+注意：开口直接给核心判断，不要写任何免责声明，也不要交代「用市值除以股价推算股数」之类的算术草稿过程。
 
-用 Markdown 输出，表格优先。`,
+### 1. 现价在讲一个多悲观（或乐观）的故事？
+结合当前估值倍数（P/FCF）、现金流回报率与反向 DCF 隐含增速，用大白话说清楚：市场先生给它定今天这个价，相当于默认它未来十年过着怎样的日子（比如现金流每年萎缩、原地踏步，还是仍需保持较快增长）？
+
+### 2. 预期 vs 现实：市场是不是反应过度了？
+拿现价隐含的预期，去对照公司过去 5 年真正做到的增长与利润率，再横比同行业优质对手的定价。客观评判：眼下的低估值到底是「市场被短期鬼影吓破了胆」，还是「高增长时代结束后的合理估值下移」？
+
+### 3. 打破僵局的胜负手（2–3 个预期修正开关）
+未来一两年，哪两三个具体经营指标一旦超预期（或不及预期），最能扭转市场先生的成见？请写出具体需要看到什么量级的数字变化。
+
+### 4. 三情景估值账本
+用一张清爽的 Markdown 表格列出 **悲观 / 基准 / 乐观** 三种情景下的：核心经营假设、估值方法、对应每股价值（美元）以及相对现价的空间，最后用两句话总结当前的赔率划不划算。`,
     },
   },
   ...berkshireTemplates,
@@ -142,6 +170,8 @@ export function SkillsPage() {
   }, [sel, current?.updatedAt]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const dirty = sel === "new" ? !same(draft, emptyInput) : current ? !same(draft, toInput(current)) : false;
+  const matchedPreset = templates.find((t) => t.name !== "空白" && (t.skill.name === draft.name.trim() || t.name === draft.name.trim()))?.skill;
+  const hasNewerPreset = !!matchedPreset && matchedPreset.instructions.trim() !== draft.instructions.trim();
   const startNew = (t: SkillInput) => {
     setSel("new");
     setDraft({ ...t });
@@ -181,9 +211,9 @@ export function SkillsPage() {
   return (
     <div className="page skills-page">
       <div className="card-head plain">
-        <h1 className="ptitle">Skills</h1>
+        <h1 className="ptitle">分析模板</h1>
         <span className="muted">
-          用你自己的分析方法替换内置诊断：提示词只给事实数据（财报、行情、估值统计、专业指标、同行、新闻），不带系统的「凸性错杀」立场、判定和评级；结果按公司保存。在公司详情页的「Skills 分析」里运行。
+          用自定义指令跑纯事实数据（不带筛选结论），结果按公司保存。
         </span>
       </div>
       <div className="skills-layout">
@@ -195,18 +225,18 @@ export function SkillsPage() {
             ))}
           </div>
           {items == null && <p className="muted small pad">加载中…</p>}
-          {items?.length === 0 && sel !== "new" && <p className="muted small pad">还没有 skill。从上面选一个模板开始，改成你自己的方法。</p>}
+          {items?.length === 0 && sel !== "new" && <p className="muted small pad">暂无模板，点上方预设新建。</p>}
           {sel === "new" && (
             <button className="skill-item on">
-              <b>{draft.name || "新 skill"}</b>
+              <b>{draft.name || "新建模板"}</b>
               <small>未保存</small>
             </button>
           )}
           {items?.map((s) => (
             <button key={s.id} className={`skill-item ${sel === s.id ? "on" : ""}`} onClick={() => setSel(s.id)}>
               <b>{s.name}</b>
-              <small>{s.description || "（无说明）"}</small>
-              <small className="muted">{s.engine ? engineShort[s.engine] : "跟随 AI 设置"} · 已保存 {s.runs} 次结果</small>
+              <small>{s.description || "无说明"}</small>
+              <small className="muted">{s.engine ? engineShort[s.engine] : "跟随默认模型"} · 已跑 {s.runs} 次</small>
             </button>
           ))}
         </div>
@@ -219,14 +249,24 @@ export function SkillsPage() {
             </label>
             <label className="field">
               说明（可选）
-              <input type="text" value={draft.description} maxLength={300} placeholder="一句话说明这个 skill 看什么" onChange={(e) => setDraft({ ...draft, description: e.target.value })} />
+              <input type="text" value={draft.description} maxLength={300} placeholder="一句话写清这个模板看什么" onChange={(e) => setDraft({ ...draft, description: e.target.value })} />
             </label>
             <label className="field">
-              <span className="field-row">分析指令<small className="muted">放在提示词最前面；后面系统会附上这家公司的事实数据</small></span>
-              <textarea className="mono" rows={16} value={draft.instructions} placeholder="写下你希望模型怎么分析、输出什么结构……" onChange={(e) => setDraft({ ...draft, instructions: e.target.value })} />
+              <span className="field-row">
+                <span>分析指令</span>
+                <span style={{ display: "inline-flex", gap: 12, alignItems: "center" }}>
+                  {hasNewerPreset && (
+                    <button type="button" className="link small" onClick={() => setDraft({ ...draft, description: matchedPreset!.description, instructions: matchedPreset!.instructions })}>
+                      ↻ 载入新版预设指令
+                    </button>
+                  )}
+                  <small className="muted">置于提示词开头，系统自动在下方拼接该公司客观事实数据</small>
+                </span>
+              </span>
+              <textarea className="mono" rows={16} value={draft.instructions} placeholder="写清希望 AI 站在什么视角、重点追问哪些问题…" onChange={(e) => setDraft({ ...draft, instructions: e.target.value })} />
             </label>
             <div className="field">
-              <span className="field-row">附带材料<small className="muted">默认只给事实；勾选的是观点，提示词里会标明「这些是观点而不是事实」</small></span>
+              <span className="field-row">附带参考材料<small className="muted">默认只给事实；勾选项会标明仅为参考观点</small></span>
               <div className="include-row">
                 {includeKeys.map((k) => (
                   <label key={k} className="check" title={includeLabel[k].tip}>
@@ -246,7 +286,7 @@ export function SkillsPage() {
               {dirty && <button className="link small" onClick={() => (sel === "new" ? setSel(items?.[0]?.id ?? null) : setDraft(toInput(current!)))}>放弃修改</button>}
               {current && (confirmDel ? (
                 <>
-                  <span className="small">删除「{current.name}」？已保存的结果会保留。</span>
+                  <span className="small">删除「{current.name}」？已保存的结果保留。</span>
                   <button className="btn small danger" onClick={del}>确认删除</button>
                   <button className="link small" onClick={() => setConfirmDel(false)}>取消</button>
                 </>
@@ -257,19 +297,19 @@ export function SkillsPage() {
             </div>
             {current && (
               <details className="skill-preview">
-                <summary>预览发送给模型的完整提示词</summary>
+                <summary>预览完整提示词（指令 + 事实数据）</summary>
                 <div className="preview-row">
                   <input type="text" placeholder="股票代码，如 PDD" value={preview.ticker} onChange={(e) => setPreview({ ...preview, ticker: e.target.value })}
                     onKeyDown={(e) => e.key === "Enter" && runPreview()} />
                   <button className="btn small" disabled={!preview.ticker.trim() || preview.loading} onClick={runPreview}>{preview.loading ? "生成中…" : "生成预览"}</button>
-                  {dirty && <span className="small muted">预览按已保存的版本生成</span>}
+                  {dirty && <span className="small muted">预览用已保存版本</span>}
                 </div>
                 {preview.text && <pre className="prompt-preview">{preview.text}</pre>}
               </details>
             )}
           </div>
         ) : (
-          <div className="card skill-edit empty">{msg ? <p className="small muted">{msg}</p> : <p className="muted">选择左边的 skill 编辑，或从模板新建。</p>}</div>
+          <div className="card skill-edit empty">{msg ? <p className="small muted">{msg}</p> : <p className="muted">选左侧模板编辑，或点上方新建。</p>}</div>
         )}
       </div>
     </div>
@@ -304,11 +344,11 @@ export function skillLine(sr: ReturnType<typeof useSkillRuns>) {
   const last = ok[0];
   return {
     summary: sr.pending.length
-      ? `${sr.pending.length} 个分析${sr.pending.some((p) => p.active) ? "进行中" : "排队中"}`
+      ? `${sr.pending.length} 个模板${sr.pending.some((p) => p.active) ? "运行中" : "排队中"}`
       : last
         ? `最近：${last.skillName} · ${engineShort[last.engine]} · ${when(last.at)}`
-        : "用你自己的分析方法（只给事实数据）分析这家公司",
-    tag: sr.pending.length ? "分析中" : ok.length ? `${ok.length} 条结果` : "",
+        : "用自定义模板跑纯事实数据",
+    tag: sr.pending.length ? "运行中" : ok.length ? `${ok.length} 条结果` : "",
   };
 }
 
@@ -342,7 +382,7 @@ export function SkillPanel({ ticker, sr }: { ticker: string; sr: ReturnType<type
     setMsg("生成中…");
     try {
       await navigator.clipboard.writeText(await skillApi.prompt(ticker, id));
-      setMsg(id ? "已复制：skill 指令 + 事实数据" : "已复制：只有事实数据");
+      setMsg(id ? "已复制提示词与数据" : "已复制事实数据");
     } catch (e) {
       setMsg(`复制失败：${e instanceof Error ? e.message : e}`);
     }
@@ -356,20 +396,20 @@ export function SkillPanel({ ticker, sr }: { ticker: string; sr: ReturnType<type
   return (
     <div className="card skillpanel">
       <div className="card-head">
-        <strong>Skills 分析</strong>
-        <span>只给事实数据，不带系统立场 · <a href="#/skills">管理 Skills</a></span>
+        <strong>分析模板</strong>
+        <span>纯事实数据，不带系统立场 · <a href="#/skills">管理模板</a></span>
       </div>
       {skills?.length === 0 ? (
-        <p className="pad muted">还没有 skill。<a href="#/skills">去新建一个</a>（有模板可选），之后就能在这里对当前股票运行。</p>
+        <p className="pad muted">暂无模板。<a href="#/skills">去新建</a> 后即可在此运行。</p>
       ) : (
         <div className="skill-run-bar">
-          <select value={pick ?? ""} onChange={(e) => setPick(Number(e.target.value))} aria-label="选择 skill">
+          <select value={pick ?? ""} onChange={(e) => setPick(Number(e.target.value))} aria-label="选择分析模板">
             {skills?.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
           </select>
           <EngineSelect value={engine} onChange={setEngine} status={status} allowDefault defaultLabel={`默认（${engineShort[defaultEngine as EngineName]}）`} />
           <button className="btn primary small" disabled={!sk} onClick={run}>运行</button>
-          <button className="btn small" disabled={!sk} onClick={() => copy(sk?.id)} title="不调用本机 AI：把 skill 指令和事实数据复制到剪贴板，粘贴到任意聊天">复制提示词</button>
-          <button className="link small" onClick={() => copy()} title="只复制事实数据，不含任何指令">只复制事实数据</button>
+          <button className="btn small" disabled={!sk} onClick={() => copy(sk?.id)} title="复制模板指令和事实数据">复制提示词</button>
+          <button className="link small" onClick={() => copy()} title="只复制该公司事实数据">仅复制数据</button>
           {msg && <span className="small muted">{msg}</span>}
         </div>
       )}
@@ -378,7 +418,7 @@ export function SkillPanel({ ticker, sr }: { ticker: string; sr: ReturnType<type
         <div className="pad ai-running">
           {sr.pending.map((p, i) => (
             <span key={i} className="ai-job">
-              <i className="spinner" /> {engineShort[p.engine]} · {skills?.find((s) => s.id === p.skillId)?.name ?? `skill ${p.skillId}`} {p.active ? "分析中" : "排队中"}
+              <i className="spinner" /> {engineShort[p.engine]} · {skills?.find((s) => s.id === p.skillId)?.name ?? `模板 ${p.skillId}`} {p.active ? "运行中" : "排队中"}
             </span>
           ))}
         </div>
@@ -397,7 +437,7 @@ export function SkillPanel({ ticker, sr }: { ticker: string; sr: ReturnType<type
             <div className="skill-result-foot">
               {!x.error && <button className="link small" onClick={() => navigator.clipboard.writeText(x.output)}>复制结果</button>}
               <details className="inline">
-                <summary className="link small">当时的指令{x.include?.length ? ` · 附带 ${x.include.map((k) => includeLabel[k]?.label ?? k).join("、")}` : " · 只给事实"}</summary>
+                <summary className="link small">当时指令{x.include?.length ? ` · 附带 ${x.include.map((k) => includeLabel[k]?.label ?? k).join("、")}` : " · 纯事实"}</summary>
                 <pre className="prompt-preview">{x.instructions}</pre>
               </details>
               {del === x.id ? (
@@ -412,7 +452,7 @@ export function SkillPanel({ ticker, sr }: { ticker: string; sr: ReturnType<type
             </div>
           </details>
         ))}
-        {sr.items?.length === 0 && skills && skills.length > 0 && !sr.pending.length && <p className="pad small muted">这家公司还没有 skill 分析结果。</p>}
+        {sr.items?.length === 0 && skills && skills.length > 0 && !sr.pending.length && <p className="pad small muted">暂无运行记录。</p>}
       </div>
     </div>
   );

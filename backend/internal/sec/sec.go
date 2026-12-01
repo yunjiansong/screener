@@ -77,6 +77,25 @@ func DownloadFacts(ctx context.Context, c *fetch.Client, maxAge time.Duration) (
 	return c.Download(ctx, companyFactsURL, "sec/companyfacts.zip", maxAge)
 }
 
+// CompanyFacts loads one issuer without downloading the bulk archive.
+func CompanyFacts(ctx context.Context, client *fetch.Client, prev *model.Company) (*model.Company, error) {
+	key := fmt.Sprintf("CIK%010d.json", prev.CIK)
+	body, err := client.Get(ctx, "https://data.sec.gov/api/xbrl/companyfacts/"+key, "sec/companyfacts/"+key, time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	var facts factsFile
+	if err := json.Unmarshal(body, &facts); err != nil {
+		return nil, err
+	}
+	c := buildCompany(facts, 12)
+	if c == nil || len(c.Years) == 0 {
+		return nil, fmt.Errorf("SEC 未返回可用财报")
+	}
+	c.CIK, c.Ticker, c.Name, c.Exchange = prev.CIK, prev.Ticker, prev.Name, prev.Exchange
+	return c, nil
+}
+
 type spec struct {
 	gaap, ifrs []string
 	instant    bool

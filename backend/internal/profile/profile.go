@@ -5,8 +5,11 @@
 // Sources (all free):
 //   - SEC submissions + latest 10-K/20-F/40-F: business section text and XBRL revenue by segment/product/region
 //   - Wikidata → Chinese Wikipedia intro, when the company has a zh article
+//   - Wikidata facts (founded, HQ, founders, CEO, employees, industry) and the English
+//     Wikipedia lead, for a short background
 //   - Google News RSS (zh-CN, falling back to English) for headlines
 //   - translate.googleapis.com (unofficial) to render English text in Chinese
+//   - Nasdaq institutional-holdings JSON (13F summary: ownership %, holders, QoQ stickiness)
 package profile
 
 import (
@@ -25,16 +28,18 @@ import (
 )
 
 type Profile struct {
-	Overview   *Overview  `json:"overview"`
-	Wiki       *Wiki      `json:"wiki"`
-	Revenue    *Revenue   `json:"revenue"`
-	Attention  *Attention `json:"attention"`
-	News       []NewsItem `json:"news"`
-	NewsLang   string     `json:"newsLang"`   // zh | en
-	NewsHidden int        `json:"newsHidden"` // low-quality or duplicate items dropped
-	Summary    string     `json:"summary"`    // one-sentence description
-	Errors     []string   `json:"errors"`
-	FetchedAt  string     `json:"fetchedAt"`
+	Overview   *Overview   `json:"overview"`
+	Wiki       *Wiki       `json:"wiki"`
+	Background *Background `json:"background"`
+	Revenue    *Revenue    `json:"revenue"`
+	Attention  *Attention  `json:"attention"`
+	Holdings   *Holdings   `json:"holdings"` // institutional ownership; display only
+	News       []NewsItem  `json:"news"`
+	NewsLang   string      `json:"newsLang"`   // zh | en
+	NewsHidden int         `json:"newsHidden"` // low-quality or duplicate items dropped
+	Summary    string      `json:"summary"`    // one-sentence description
+	Errors     []string    `json:"errors"`
+	FetchedAt  string      `json:"fetchedAt"`
 }
 
 type Overview struct {
@@ -118,11 +123,26 @@ func Build(ctx context.Context, c Clients, co Company) *Profile {
 		p.News, p.NewsLang, p.NewsHidden = items, lang, hidden
 	})
 	wg.Go(func() {
+		b, err := background(ctx, c, co)
+		if err != nil {
+			fail("公司背景", err)
+		}
+		p.Background = b
+	})
+	wg.Go(func() {
 		a, errs := attention(ctx, c, co)
 		mu.Lock()
 		p.Attention = a
 		p.Errors = append(p.Errors, errs...)
 		mu.Unlock()
+	})
+	wg.Go(func() {
+		h, err := holdings(ctx, c, co)
+		if err != nil {
+			fail("机构持股", err)
+			return
+		}
+		p.Holdings = h
 	})
 	wg.Wait()
 	p.Summary = summarize(p)
@@ -203,7 +223,7 @@ func translate(ctx context.Context, web *fetch.Client, text string) (string, err
 	if err := flush(); err != nil {
 		return "", err
 	}
-	return out.String(), nil
+	return strings.ReplaceAll(out.String(), "\u200b", ""), nil // the translator leaves zero-width spaces
 }
 
 func translateChunk(ctx context.Context, web *fetch.Client, text string) (string, error) {

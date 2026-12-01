@@ -22,8 +22,8 @@ export function FalsifyRules({ rules, onChange }: { rules: FalsifyRule[]; onChan
   return (
     <div className="frules">
       <div className="frules-head">
-        <span>可量化的证伪条件</span>
-        <small>每次数据或股价更新时自动检查，触发后出现在首页「证伪条件触发」并发提醒邮件</small>
+        <span>量化证伪条件</span>
+        <small>财报或股价更新时自动检查，触发即发提醒</small>
       </div>
       {rules.map((r, i) => (
         <div key={i} className="frule">

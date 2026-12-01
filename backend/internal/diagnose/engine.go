@@ -209,8 +209,19 @@ func run(ctx context.Context, o runOpts, workDir, prompt string, schema []byte) 
 		}
 		args = []string{"exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-C", dir,
 			"--output-schema", schemaFile, "-o", outFile, "--color", "never"}
-		if o.Model != "" {
-			args = append(args, "-m", o.Model)
+		if m, eff, ok := strings.Cut(o.Model, ":"); ok {
+			args = append(args, "--ignore-user-config")
+			if m != "" {
+				args = append(args, "-m", m)
+			}
+			if eff != "" {
+				args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", eff))
+			}
+		} else {
+			args = append(args, "-c", "notify=[]", "-c", "mcp_servers={}", "-c", `web_search="disabled"`)
+			if o.Model != "" {
+				args = append(args, "-m", o.Model)
+			}
 		}
 		args, stdin = append(args, "-"), prompt
 	case "claude":

@@ -29,10 +29,11 @@ const BASE: Omit<Full, "growth" | "multiple"> = {
 export function latestRevGrowth(e: Evaluation): { g: number; label: string } | null {
   const days = (a: string, b: string) => (Date.parse(a) - Date.parse(b)) / 864e5;
   const t = e.ttm ?? [];
-  const last = t.at(-1) ?? e.years.at(-1);
+  const years = e.years ?? [];
+  const last = t.at(-1) ?? years.at(-1);
   if (!last?.revenue) return null;
   const prev =
-    t.length >= 2 ? t.at(-2) : [...e.years].reverse().find((y) => y.end !== last.end && days(last.end, y.end) >= 355 && y.revenue);
+    t.length >= 2 ? t.at(-2) : [...years].reverse().find((y) => y.end !== last.end && days(last.end, y.end) >= 355 && y.revenue);
   if (!prev?.revenue || prev.revenue <= 0 || last.revenue <= 0) return null;
   const yrs = days(last.end, prev.end) / 365.25;
   if (yrs < 0.9 || yrs > 2.2) return null;
@@ -82,32 +83,32 @@ function rows(v: ValueInputs, p: Full, ai: DiagnosisRow<DiagnosisResult>[]): Row
   const ok = f > 0;
   const out: Row[] = [
     {
-      key: "dcf", label: "两阶段 DCF",
-      formula: `${fl}/股 第 1 年增长 ${pct(p.growth, 1)}，${p.years} 年内线性降到永续 ${pct(p.terminal, 1)}，折现率 ${pct(p.discount, 1)}；加每股净现金`,
+      key: "dcf", label: "两阶段现金流折现（DCF）",
+      formula: `将未来现金流折算为今日现值：假设${fl}首年增长 ${pct(p.growth, 1)}，${p.years} 年内线性回落至永续 ${pct(p.terminal, 1)}，按 ${pct(p.discount, 1)} 折现后加每股净现金`,
       value: ok && p.discount > p.terminal ? dcf(f, p.growth, p.discount, p.terminal, p.years) + v.netCash : null,
-      note: ok ? undefined : "FCF 为负，不适用",
+      note: ok ? undefined : "自由现金流为负，不适用",
     },
     {
-      key: "epv", label: "无增长价值（EPV）",
-      formula: `${fl}/股 ÷ 折现率 ${pct(p.discount, 1)} + 每股净现金。假设永不增长，是保守的底线`,
+      key: "epv", label: "零增长盈利价值（EPV）",
+      formula: `保守底线估值：假设公司未来永远零增长，仅靠维持当前${fl}所能支撑的价值（${fl}/股 ÷ 折现率 ${pct(p.discount, 1)} + 每股净现金）`,
       value: ok ? f / p.discount + v.netCash : null,
     },
     {
-      key: "multiple", label: "历史倍数回归",
-      formula: `${fl}/股 × P/FCF ${p.multiple != null ? `${p.multiple.toFixed(1)}x` : "—"}（默认为系统目标倍数 = min(自身历史中位, 上限)）`,
+      key: "multiple", label: "历史估值中枢回归",
+      formula: `均值回归估值：假设悲观情绪修复，P/FCF 倍数回到 ${p.multiple != null ? `${p.multiple.toFixed(1)}x` : "—"}（默认取自身历史中位数，受上限约束）`,
       value: ok && p.multiple != null ? f * p.multiple : null,
     },
     {
-      key: "graham", label: "格雷厄姆公式",
-      formula: `EPS × (8.5 + 2g) × 4.4 ÷ Y：EPS 取近期平均，g = ${(p.growth * 100).toFixed(1)}，Y = AAA 公司债收益率 ${(p.aaa * 100).toFixed(1)}`,
+      key: "graham", label: "格雷厄姆成长公式",
+      formula: `经典盈利估值：综合近期平均每股收益（EPS）、预期增速 ${(p.growth * 100).toFixed(1)}% 与 AAA 公司债收益率 ${(p.aaa * 100).toFixed(1)}% 推算`,
       value: v.eps != null && v.eps > 0 && p.aaa > 0 ? (v.eps * (8.5 + 2 * p.growth * 100) * 4.4) / (p.aaa * 100) : null,
-      note: v.eps != null && v.eps <= 0 ? "EPS 为负，不适用" : undefined,
+      note: v.eps != null && v.eps <= 0 ? "每股收益为负，不适用" : undefined,
     },
     {
-      key: "grahamNumber", label: "格雷厄姆数",
-      formula: "√(22.5 × EPS × 每股净资产)：PE ≤ 15 且 PB ≤ 1.5 的上限价。轻资产公司净资产低，会严重低估，默认不计入",
+      key: "grahamNumber", label: "格雷厄姆防御上限",
+      formula: "传统重资产防御标准（同时满足 PE ≤ 15 与 PB ≤ 1.5 的上限价）；轻资产公司账面净资产偏低，不适用此法（默认不计入）",
       value: v.eps != null && v.bookValue != null && v.eps > 0 && v.bookValue > 0 ? Math.sqrt(22.5 * v.eps * v.bookValue) : null,
-      note: v.bookValue != null && v.bookValue <= 0 ? "净资产为负，不适用" : undefined,
+      note: v.bookValue != null && v.bookValue <= 0 ? "每股净资产为负，不适用" : undefined,
     },
   ];
   for (const d of ai) {
@@ -259,20 +260,20 @@ export function SafetyMargin({ e, v, ai, vp }: { e: Evaluation; v: ValueInputs; 
       </div>
       <div className="mos-sum">
         <div>
-          <span>内在价值 / 股</span>
+          <span>综合内在价值 / 股</span>
           <b>{usd(iv)}</b>
-          <small>{used.length} 种方法的中位{used.length > 1 ? `，范围 ${usd(Math.min(...used.map((r) => r.value!)))}–${usd(Math.max(...used.map((r) => r.value!)))}` : ""}</small>
+          <small>{used.length} 种估值方法的中位数{used.length > 1 ? `（区间 ${usd(Math.min(...used.map((r) => r.value!)))}–${usd(Math.max(...used.map((r) => r.value!)))}）` : ""}</small>
         </div>
         <div>
           <span>安全边际买入价</span>
           <b className="buy">{usd(buy)}</b>
-          <small>内在价值 × (1 − {pct(p.mos)})</small>
+          <small>内在价值扣除 {pct(p.mos)} 安全边际</small>
         </div>
         <div>
-          <span>现价</span>
+          <span>当前股价</span>
           <b>{usd(v.price)}</b>
           <small className={gap == null ? "" : gap <= 0 ? "pos" : "neg"}>
-            {gap == null ? "—" : gap <= 0 ? `已低于买入价 ${pct(-gap, 1)}` : `还需下跌 ${pct(1 - buy! / v.price, 1)} 才到买入价`}
+            {gap == null ? "—" : gap <= 0 ? `已具安全边际（较买入上限折让 ${pct(1 - v.price / buy!, 1)}）` : `距安全边际买价尚差 ${pct(1 - buy! / v.price, 1)} 跌幅`}
           </small>
         </div>
       </div>
@@ -306,7 +307,7 @@ export function SafetyMargin({ e, v, ai, vp }: { e: Evaluation; v: ValueInputs; 
         </tbody>
       </table>
       {!ai.some((d) => d.result.fairValue) && (
-        <p className="small muted">AI 估值：诊断时会让模型给出每股内在价值区间和假设；现有诊断早于这个功能，下次诊断后出现在表里。</p>
+        <p className="small muted">跑完 AI 诊断后，这里会并列显示模型的估值区间。</p>
       )}
       <details className="mos-params">
         <summary>调整假设{dirty ? "（未保存）" : ""}</summary>
@@ -336,15 +337,12 @@ export function SafetyMargin({ e, v, ai, vp }: { e: Evaluation; v: ValueInputs; 
           </label>
         </div>
         <p className="small muted">
-          输入（美元 / 流通股，ADS 已折算）：正常化 FCF {usd(v.fcf)} · 最新 12 个月 FCF {usd(v.latestFcf)} · 近期平均 EPS {usd(v.eps)} · 每股净资产 {usd(v.bookValue)} · 每股净现金 {usd(v.netCash)} ·
-          过去 5 年 FCF 年增速 {v.histFcfGrowth != null ? pct(v.histFcfGrowth, 1) : "—"} · 自身历史 P/FCF 中位 {v.medianMultiple != null ? `${v.medianMultiple.toFixed(1)}x` : "—"}（10 分位 {v.p10Multiple != null ? `${v.p10Multiple.toFixed(1)}x` : "—"}）。
-          最近一年收入增速 {rev ? `${pct(rev.g, 1)}（${rev.label}）` : "—"}。
-          起始增长率默认取「过去 5 年 FCF 增速、最近一年收入增速、8%」中最低的，不低于 0；DCF 里增长率逐年线性降到永续增速。
-          {implied != null && ` 现价隐含的 FCF 增速是 ${pct(implied, 1)} / 年（反向 DCF，增速恒定 10 年、折现率 10%）：起始增长率高于它，说明你比市场乐观。`}
+          每股输入（USD，ADS 已折算）：正常化 FCF {usd(v.fcf)} · TTM FCF {usd(v.latestFcf)} · 平均 EPS {usd(v.eps)} · 净资产 {usd(v.bookValue)} · 净现金 {usd(v.netCash)} · 5 年 FCF 增速 {v.histFcfGrowth != null ? pct(v.histFcfGrowth, 1) : "—"} · 历史 P/FCF 中位 {v.medianMultiple != null ? `${v.medianMultiple.toFixed(1)}x` : "—"}（P10 {v.p10Multiple != null ? `${v.p10Multiple.toFixed(1)}x` : "—"}）· 近一年收入 {rev ? `${pct(rev.g, 1)}（${rev.label}）` : "—"}。
+          默认起始增速取「5 年 FCF 增速、近一年收入增速、8%」之低值（下限 0），逐年线性降至永续。{implied != null && ` 现价隐含增速 ${pct(implied, 1)}/年，高于此值即比市场乐观。`}
         </p>
         <div className="mos-actions">
           <button className="btn primary small" disabled={!dirty} onClick={() => save("company")}>保存为本公司假设</button>
-          <button className="btn small" onClick={() => save("default")} title="安全边际、折现率、永续增长、年数、AAA 收益率、FCF 起点和勾选的方法作为所有公司的默认；增长率、倍数和我的估计只存本公司">设为默认</button>
+          <button className="btn small" onClick={() => save("default")} title="通用参数存为全局默认；增速、倍数与个人估值仅存本公司">设为默认</button>
           {saved?.company && <button className="link small" onClick={() => save("reset")}>恢复默认</button>}
           {dirty && <button className="link small" onClick={() => setDraft({})}>放弃修改</button>}
           {msg && <span className="small muted">{msg}</span>}

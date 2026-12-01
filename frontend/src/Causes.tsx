@@ -19,19 +19,20 @@ interface Hypo {
   evidence: string[];
 }
 
-const levelText: Record<Level, string> = { high: "较可能", medium: "有迹象", low: "不像", unknown: "看不出" };
+const levelText: Record<Level, string> = { high: "高度吻合", medium: "有迹象", low: "基本排除", unknown: "待定性" };
 const levelRank: Record<Level, number> = { high: 3, medium: 2, unknown: 1, low: 0 };
-const kindText: Record<Kind, string> = { trap: "陷阱型", repair: "可修复", neutral: "中性" };
+const kindText: Record<Kind, string> = { trap: "价值陷阱", repair: "有望修复", neutral: "估值消化" };
 const kindTip: Record<Kind, string> = {
-  trap: "下跌反映了真实的价值损失，便宜可能是陷阱",
-  repair: "外部或暂时的原因，基本面没坏，价格有修复的可能",
-  neutral: "价格回落有道理，但不一定意味着价值受损",
+  trap: "生意或盈利能力真实受损，便宜往往有硬伤",
+  repair: "外部冲击或暂时失宠，主业根基未坏，具备均值回归潜力",
+  neutral: "主要消化过去过高的估值或增速换挡，未必代表生意变差",
 };
 
 const opm = (y?: Year) => (y?.opIncome != null && y.revenue ? y.opIncome / y.revenue : null);
 const gpm = (y?: Year) => (y?.grossProfit != null && y.revenue ? y.grossProfit / y.revenue : null);
-const pp = (x: number) => `${x >= 0 ? "+" : ""}${(x * 100).toFixed(1)}pp`;
+const ppDiff = (d: number) => `${d >= 0 ? "高出" : "低于"} 5 年常态 ${Math.abs(d * 100).toFixed(1)} 个百分点`;
 const sgn = (x: number, d = 0) => `${x >= 0 ? "+" : ""}${pct(x, d)}`;
+const ratioWord = (r: number) => (r >= 2 ? `放大至 ${r.toFixed(1)} 倍` : r >= 1.06 ? `升温 +${Math.round((r - 1) * 100)}%` : r <= 0.94 ? `降温 −${Math.round((1 - r) * 100)}%` : "基本持平");
 
 function metricOf(e: Evaluation, name: string): Metric | undefined {
   for (const g of e.analysis?.groups ?? []) {
@@ -65,22 +66,22 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
     if (om != null && q.opMargin != null) {
       const d = om - q.opMargin;
       if (d < -0.05) s++; else if (d < -0.03) m++;
-      ev.push(`最新 12 个月营业利润率 ${pct(om, 1)}，5 年中位 ${pct(q.opMargin, 1)}（${pp(d)}）`);
+      ev.push(`近期营业利润率 ${pct(om, 1)}（${ppDiff(d)}，常态 ${pct(q.opMargin, 1)}）`);
     }
     if (v?.latestFcfVsAvg != null) {
       if (v.latestFcfVsAvg < 0.7) s++; else if (v.latestFcfVsAvg < 0.85) m++;
-      ev.push(`最新 12 个月 FCF 是近期均值的 ${pct(v.latestFcfVsAvg)}`);
+      ev.push(`近期自由现金流相当于近 3 年均值的 ${pct(v.latestFcfVsAvg)}`);
     }
     if (rev) {
       if (rev.g < -0.05) s++; else if (rev.g < 0) m++;
-      ev.push(`收入同比 ${sgn(rev.g, 1)}`);
+      ev.push(`近一年营收同比 ${sgn(rev.g, 1)}`);
     }
     const f = e.analysis?.fscore;
     if (f) {
       if (f.value <= 3) s++; else if (f.value <= 5) m++;
-      ev.push(`Piotroski F 分数 ${f.value}/${f.max}`);
+      ev.push(`财务健康度 F 分 ${f.value}/${f.max}`);
     }
-    add({ key: "deterioration", label: "基本面正在恶化", kind: "trap", method: "利润率趋势 + FCF 保持 + Piotroski F 分数", level: ev.length ? grade(s, m) : "unknown", evidence: ev });
+    add({ key: "deterioration", label: "基本面恶化", kind: "trap", method: "利润率趋势 + FCF 保持 + Piotroski F", level: ev.length ? grade(s, m) : "unknown", evidence: ev });
   }
 
   // 2. cyclical peak
@@ -89,11 +90,11 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
     const om = opm(last);
     const d = om != null && q.opMargin != null ? om - q.opMargin : null;
     add({
-      key: "cyclical", label: "周期顶部利润", kind: "trap", method: "行业周期属性 + 利润率相对历史的位置",
+      key: "cyclical", label: "周期高点利润", kind: "trap", method: "行业周期属性 + 利润率相对历史的位置",
       level: !cyc ? "low" : d != null && d > 0.03 ? "high" : "medium",
       evidence: [
-        cyc ? `${e.industry || e.sector} 属周期性行业` : `${e.industry || e.sector || "该行业"} 一般不算强周期`,
-        cyc && d != null && (d > 0.03 ? `利润率比 5 年中位高 ${pp(d)}，可能处在周期高位，「便宜」是因为利润会回落` : `利润率比 5 年中位 ${pp(d)}，不像周期顶部`),
+        cyc ? `${e.industry || e.sector} 具有明显行业周期性` : `${e.industry || e.sector || "该行业"} 周期波动相对温和`,
+        cyc && d != null && (d > 0.03 ? `当前利润率${ppDiff(d)}，提防身处景气顶点、表观低估值随利润回落而消失` : `当前利润率${ppDiff(d)}，并非景气顶点的虚胖盈利`),
       ],
     });
   }
@@ -155,7 +156,7 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
     }
     const imputed = [...e.years.slice(-5), ...(e.ttm ?? [])].filter((y) => y.capexImputed).length;
     if (imputed) ev.push(`${imputed} 期资本开支未披露、按历史比例估算`);
-    add({ key: "accounting", label: "盈利质量 / 会计疑点", kind: "trap", method: "Sloan 应计异常 + 现金转化率 + 股权激励", level: ev.length ? grade(s, m) : "unknown", evidence: ev });
+    add({ key: "accounting", label: "盈利质量存疑", kind: "trap", method: "Sloan 应计异常 + 现金转化率 + 股权激励", level: ev.length ? grade(s, m) : "unknown", evidence: ev });
   }
 
   // 5. dilution
@@ -166,7 +167,7 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
     if (yoy != null) { if (yoy > 0.03) s++; else if (yoy > 0.01) m++; }
     if (five != null) { if (five > 0.15) s++; else if (five > 0.05) m++; }
     add({
-      key: "dilution", label: "股东被稀释", kind: "trap", method: "股本变化",
+      key: "dilution", label: "股本稀释", kind: "trap", method: "股本变化",
       level: yoy == null && five == null ? "unknown" : grade(s, m),
       evidence: [yoy != null && `股本同比 ${sgn(yoy, 1)}`, five != null && `5 年累计 ${sgn(five, 1)}`],
     });
@@ -181,8 +182,8 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
       key: "disruption", label: "结构性颠覆 / 护城河受损", kind: "trap", method: "毛利率趋势 + 增速变化（定性为主，看 AI 与新闻）",
       level: weak ? "medium" : "unknown",
       evidence: [
-        d != null && `毛利率 ${pct(g!, 1)}，5 年中位 ${pct(q.grossMargin!, 1)}（${pp(d)}）`,
-        weak ? "毛利率下滑同时增长放缓，定价权可能在减弱" : "数据看不出，需要判断竞争格局和需求变化",
+        d != null && `近期毛利率 ${pct(g!, 1)}（${ppDiff(d)}，常态 ${pct(q.grossMargin!, 1)}）`,
+        weak ? "毛利率下滑叠加营收降速，定价权明显承压" : "单看财务报表难以定性，需结合行业竞争格局判断",
       ],
     });
   }
@@ -214,15 +215,15 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
       const fcf = (1 + v.drawdown) / (now / then) - 1;
       const share = Math.log(now / then) / Math.log(1 + v.drawdown);
       add({
-        key: "derating", label: "估值从高位回落", kind: "neutral", method: "跌幅拆解：股价变化 = 估值倍数变化 × FCF 变化",
+        key: "derating", label: "高估值回落", kind: "neutral", method: "跌幅拆解：股价变化 = 估值倍数变化 × FCF 变化",
         level: v.drawdown > -0.15 ? "low" : share >= 0.8 && fcf > -0.1 ? "high" : share >= 0.5 ? "medium" : "low",
         evidence: [
           `5 年高点（${top!.date.slice(0, 7)}）P/FCF ${then.toFixed(0)}x → 现在 ${now.toFixed(0)}x（${sgn(mult)}），同期每股 FCF 约 ${sgn(fcf)}`,
-          `${share >= 1 ? "倍数收缩比股价跌得还多（FCF 在增长），下跌全部来自估值" : `跌幅约 ${pct(Math.max(0, share))} 来自估值收缩，其余来自 FCF 下降`}${v.median != null && then > v.median * 1.5 ? `；高点时倍数是历史中位 ${v.median.toFixed(0)}x 的 ${(then / v.median).toFixed(1)} 倍` : ""}`,
+          `${share >= 1 ? "FCF 仍在增长，跌幅全来自杀估值" : `约 ${pct(Math.max(0, share))} 跌幅来自杀估值，其余来自 FCF 下降`}${v.median != null && then > v.median * 1.5 ? `；高点倍数为历史中位 ${v.median.toFixed(0)}x 的 ${(then / v.median).toFixed(1)} 倍` : ""}`,
         ],
       });
     } else {
-      add({ key: "derating", label: "估值从高位回落", kind: "neutral", method: "跌幅拆解：股价变化 = 估值倍数变化 × FCF 变化", level: v && v.drawdown >= -0.05 ? "low" : "unknown", evidence: [v && v.drawdown >= -0.05 ? "股价接近 5 年高点" : "缺少高点时的估值倍数"] });
+      add({ key: "derating", label: "高估值回落", kind: "neutral", method: "跌幅拆解：股价变化 = 估值倍数变化 × FCF 变化", level: v && v.drawdown >= -0.05 ? "low" : "unknown", evidence: [v && v.drawdown >= -0.05 ? "股价接近 5 年高点" : "缺少高点时的估值倍数"] });
     }
   }
 
@@ -236,16 +237,16 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
       add({
         key: "industry", label: "行业 / 板块整体下跌", kind: "repair", method: "同业相对表现（同行中位跌幅）",
         level: med <= -0.3 && gap > -0.15 ? "high" : med <= -0.2 ? "medium" : "low",
-        evidence: [`同行较 5 年高点中位 ${pct(med)}，本公司 ${pct(dd)}（${grp}，均通过 L1）`],
+        evidence: [`优质同行较 5 年高点中位回撤 ${pct(-med)}，本公司回撤 ${pct(-dd)}（${grp}）`],
       });
       add({
         key: "company", label: "公司特有问题", kind: "neutral", method: "同业相对表现（比同行多跌多少）",
         level: gap <= -0.25 ? "high" : gap <= -0.15 ? "medium" : "low",
-        evidence: [`比同行中位多跌 ${pct(-gap)}${gap <= -0.15 ? "，市场在为这家公司的特有问题定价，要找到是什么" : ""}`],
+        evidence: [gap < 0 ? `较同行中位额外多跌 ${((-gap) * 100).toFixed(0)} 个百分点${gap <= -0.15 ? "，明显跑输同行，需重点排查自身隐患" : ""}` : `回撤幅度小于同行中位 ${((gap) * 100).toFixed(0)} 个百分点，抗跌性优于同行`],
       });
     } else {
       for (const [key, label, kind] of [["industry", "行业 / 板块整体下跌", "repair"], ["company", "公司特有问题", "neutral"]] as const)
-        add({ key, label, kind, method: "同业相对表现", level: "unknown", evidence: [peers ? peers.reason ?? "同行不足" : "同行数据加载中…"] });
+        add({ key, label, kind, method: "同业相对表现", level: "unknown", evidence: [peers ? peers.reason ?? "可比同行不足" : "同行数据加载中…"] });
     }
   }
 
@@ -257,9 +258,9 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
       key: "event", label: "一次性 / 外部事件", kind: "repair", method: "新闻关键词（诉讼、监管、关税、召回…）+ 地缘折价",
       level: news.length >= 2 || (china && news.length) ? "high" : news.length || china ? "medium" : profile ? "low" : "unknown",
       evidence: [
-        china && "中国公司：监管、地缘政治、审计与退市风险带来长期折价",
-        ...news.map((n) => `新闻：${n.title}${n.move != null ? `（次日 ${sgn(n.move, 1)}）` : ""}`),
-        !china && !news.length && (profile ? "近期新闻里没有诉讼、监管、关税类关键词" : "新闻加载中…"),
+        china && "中概及涉华资产：常受政策周期、地缘博弈与跨市场情绪折价影响",
+        ...news.map((n) => `近期报道：${n.title}${n.move != null ? `（发布后首日 ${sgn(n.move, 1)}）` : ""}`),
+        !china && !news.length && (profile ? "近两个月新闻未见诉讼、监管调查、关税或召回等冲击词" : "新闻加载中…"),
       ],
     });
   }
@@ -271,11 +272,11 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
     const cool = ratios.length > 0 && ratios.every((r) => r < 0.85);
     const small = (v?.marketCapUsd ?? Infinity) < 5e9;
     add({
-      key: "neglect", label: "被市场忽视", kind: "repair", method: "关注度（成交量、维基浏览）+ 市值规模",
+      key: "neglect", label: "市场冷落与忽视", kind: "repair", method: "关注度（成交量、维基浏览）+ 市值规模",
       level: !ratios.length ? (small ? "medium" : "unknown") : cool && small ? "high" : cool || small ? "medium" : "low",
       evidence: [
-        ratios.length ? `近 30 天关注度是此前的 ${ratios.map((r) => `×${r.toFixed(2)}`).join(" / ")}（${ser.map((s) => (s.key === "volume" ? "成交量" : "维基")).join(" / ")}）` : "",
-        v && `市值 ${money(v.marketCapUsd)}${small ? "，小盘股覆盖少" : ""}`,
+        ratios.length ? `近 30 天热度：${ser.filter((s) => s.ratio != null).map((s) => `${s.key === "volume" ? "成交量" : "百科关注"}${ratioWord(s.ratio!)}`).join("，")}` : "",
+        v && `当前市值 ${money(v.marketCapUsd)}${small ? "，中小市值机构覆盖较少" : ""}`,
       ],
     });
   }
@@ -301,7 +302,7 @@ export function CheapCauses({ e, profile, ai, peers }: { e: Evaluation; profile:
   const [all, setAll] = useState(false);
   const { hs, withAI } = rankedCauses(e, peers, profile, ai);
   const shown = all ? hs : hs.filter((h) => h.rank >= 2);
-  const likely = hs.filter((h) => h.level === "high");
+  const likely = hs.filter((h) => h.level === "high" || h.aiHigh > 0);
   const traps = likely.filter((h) => h.kind === "trap").length;
   const repairs = likely.filter((h) => h.kind === "repair").length;
 
@@ -309,14 +310,14 @@ export function CheapCauses({ e, profile, ai, peers }: { e: Evaluation; profile:
     <div className="card causes">
       <div className="card-head">
         <strong>股价低迷的可能原因</strong>
-        <span title="一家公司往往几个原因同时存在：这里列出的是可能性，按系统和 AI 的判断排序，不是结论">
-          12 项排查 · 系统按数据判断{withAI.length ? ` · ${withAI.map((d) => engineShort[d.engine]).join("、")} 逐项判断` : ""}
+        <span title="多种原因往往并存，按系统与 AI 排序，仅供参考">
+          12 项排查{withAI.length ? ` · 含 ${withAI.map((d) => engineShort[d.engine]).join("、")}` : ""}
         </span>
       </div>
       <p className="causes-lead">
         {likely.length
-          ? <>系统看最可能：{likely.map((h) => h.label).join("、")}。{traps > repairs ? <b className="neg">陷阱型原因占多数，便宜可能有道理。</b> : repairs > traps ? <b className="pos">可修复的外部原因为主。</b> : traps ? "陷阱型和可修复的原因都有，要分清主次。" : ""}</>
-          : "数据里没有特别突出的原因，需要结合新闻和 AI 看。"}
+          ? <>核心疑点：{likely.map((h) => h.label).join("、")}。{traps > repairs && traps >= likely.length / 2 ? <b className="neg">多数指向基本面硬伤，便宜多半有内在原因，切忌盲目抄底。</b> : repairs > traps && repairs >= likely.length / 2 ? <b className="pos">以板块逆风或暂时失宠为主，具备错杀修复基础。</b> : traps && repairs ? "内伤隐患与外部逆风交织，需重点辨别谁是主因。" : ""}</>
+          : "财务数据未见单一硬伤，建议结合近期报道与 AI 深度研判排查定性因素。"}
       </p>
       <div className="causes-list">
         {shown.map((h) => (
@@ -343,7 +344,7 @@ export function CheapCauses({ e, profile, ai, peers }: { e: Evaluation; profile:
       <div className="causes-foot">
         {hs.length > shown.length && <button className="link small" onClick={() => setAll(true)}>其余 {hs.length - shown.length} 项（不像 / 看不出）</button>}
         {all && <button className="link small" onClick={() => setAll(false)}>收起</button>}
-        {!withAI.length && <span className="small muted">AI 逐项判断会在下次诊断后出现；定性的原因（颠覆、事件）主要靠它和新闻。</span>}
+        {!withAI.length && <span className="small muted">跑完 AI 诊断后会补齐逐项判断（定性因素以 AI 和新闻为主）。</span>}
       </div>
     </div>
   );

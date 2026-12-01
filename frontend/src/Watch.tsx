@@ -14,17 +14,17 @@ interface FieldDef {
 }
 
 const fields: FieldDef[] = [
-  { key: "priceBelow", label: "股价 ≤", kind: "price", hint: "你的买入区间，美元", perCompanyOnly: true },
-  { key: "priceAbove", label: "股价 ≥", kind: "price", hint: "涨回这里再看一眼", perCompanyOnly: true },
-  { key: "dailyDrop", label: "单日跌幅 ≤", kind: "pct", hint: "如 -7 表示单日跌 7% 以上" },
+  { key: "priceBelow", label: "股价 ≤", kind: "price", hint: "目标买入价（美元）", perCompanyOnly: true },
+  { key: "priceAbove", label: "股价 ≥", kind: "price", hint: "目标复查价（美元）", perCompanyOnly: true },
+  { key: "dailyDrop", label: "单日跌幅 ≤", kind: "pct", hint: "如 -7（单日跌超 7%）" },
   { key: "drawdown", label: "较5年高点 ≤", kind: "pct", hint: "如 -50" },
   { key: "fcfYield", label: "FCF 收益率 ≥", kind: "pct", hint: "如 10" },
-  { key: "multiple", label: "P/FCF ≤", kind: "times", hint: "倍数，如 12" },
+  { key: "multiple", label: "P/FCF ≤", kind: "times", hint: "如 12" },
   { key: "upside", label: "估值修复上行 ≥", kind: "pct", hint: "如 150" },
-  { key: "newsMove", label: "新闻引发涨跌 ≥", kind: "pct", hint: "新闻发布后首个交易日 |涨跌|，如 8" },
-  { key: "stageDrop", label: "跌出筛选层", kind: "bool", hint: "最新筛选比加入时少通过一层" },
-  { key: "newQuarter", label: "新财报", kind: "bool", hint: "出了新季报/年报，数据口径更新" },
-  { key: "review", label: "到期复查", kind: "bool", hint: "到了你在判断里写的下次复查日期" },
+  { key: "newsMove", label: "新闻异动 ≥", kind: "pct", hint: "新闻后首日 |涨跌|，如 8" },
+  { key: "stageDrop", label: "跌出筛选层", kind: "bool", hint: "通过层数低于加入时" },
+  { key: "newQuarter", label: "新财报", kind: "bool", hint: "季报或年报口径更新" },
+  { key: "review", label: "到期复查", kind: "bool", hint: "到达设定的复查日" },
 ];
 
 const toInput = (f: FieldDef, v: number | boolean | undefined) =>
@@ -140,9 +140,9 @@ export function WatchlistPage({ onOpen }: { onOpen: (t: string) => void }) {
       <div className="toolbar">
         <div className="left">
           <h2 className="ptitle">观察列表</h2>
-          <span className="muted">在详情页把结论设为「加入观察」，或点「加入观察列表」，公司就会出现在这里。</span>
+          <span className="muted">在个股页将定性设为「先入观察」或勾选盯盘提醒后，会自动纳入此处跟踪</span>
         </div>
-        <button className="btn primary" disabled={busy} onClick={runScan}>{busy ? "扫描中…" : "立即扫描"}</button>
+        <button className="btn primary" disabled={busy} onClick={runScan}>{busy ? "正在扫描最新行情…" : "立即扫描"}</button>
       </div>
       {error && <p className="error">{error}</p>}
       {scan && <ScanBanner r={scan} />}
@@ -197,11 +197,11 @@ export function WatchlistPage({ onOpen }: { onOpen: (t: string) => void }) {
               </div>
             );
           })}
-          {rows && rows.length === 0 && <div className="empty">观察列表是空的。打开一家候选公司，结论选「加入观察」即可。</div>}
+          {rows && rows.length === 0 && <div className="empty">暂无跟踪中的标的。在任意个股页点选「先入观察」即可纳入盯盘。</div>}
           {!rows && !error && <div className="empty">加载中…</div>}
         </div>
       </div>
-      <p className="foot">价格来自 Yahoo 最新日线；估值指标 = 最近一次全市场筛选的正常化 FCF 按最新价格重算。提醒只在条件「刚满足」时发一次，条件消失后再次满足才会再发。</p>
+      <p className="foot">按 Yahoo 最新日线与最近筛选的正常化 FCF 重算估值；同一条件首次触发提醒一次，恢复后才重置。</p>
     </div>
   );
 }
@@ -284,7 +284,7 @@ export function AlertSettingsPage() {
               <input type="password" value={s.smtp.password ?? ""} placeholder={meta.passwordFromEnv ? "已从环境变量 SMTP_PASSWORD 读取" : meta.hasPassword ? "已保存（留空不修改）" : "Gmail 需要「应用专用密码」"} onChange={(e) => smtp("password", e.target.value)} /></label>
             <label className="frm"><span>发件人（可选）</span><input value={s.smtp.from} placeholder="默认同登录账号" onChange={(e) => smtp("from", e.target.value)} /></label>
             <label className="frm"><span>邮件里的链接</span><input value={s.baseUrl} onChange={(e) => setS({ ...s, baseUrl: e.target.value })} /></label>
-            <p className="small muted">密码保存在本机 data/screener.db（明文）。更稳妥的做法是不在这里填，改用环境变量 SMTP_PASSWORD 启动服务。没配置 SMTP 时，提醒邮件会存到 data/outbox/ 方便预览。</p>
+            <p className="small muted">密码明文存库，建议通过环境变量 SMTP_PASSWORD 配置；未配置时邮件将输出至 data/outbox/。</p>
             <div className="row-links">
               <button className="btn primary" disabled={busy} onClick={save}>保存</button>
               <button className="btn" disabled={busy} onClick={test}>发送测试邮件</button>

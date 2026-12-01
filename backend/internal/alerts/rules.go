@@ -98,16 +98,16 @@ func levelConditions(r Rules, s Snapshot) []Condition {
 		}
 	}
 	if r.PriceBelow != nil {
-		add("price_below", "价格下穿", true, s.Price <= *r.PriceBelow, fmt.Sprintf("股价 $%.2f ≤ 你设的 $%.2f", s.Price, *r.PriceBelow))
+		add("price_below", "价格下穿", true, s.Price <= *r.PriceBelow, fmt.Sprintf("股价 $%.2f ≤ 目标阈值 $%.2f", s.Price, *r.PriceBelow))
 	}
 	if r.PriceAbove != nil {
-		add("price_above", "价格上穿", true, s.Price >= *r.PriceAbove, fmt.Sprintf("股价 $%.2f ≥ 你设的 $%.2f", s.Price, *r.PriceAbove))
+		add("price_above", "价格上穿", true, s.Price >= *r.PriceAbove, fmt.Sprintf("股价 $%.2f ≥ 目标阈值 $%.2f", s.Price, *r.PriceAbove))
 	}
 	if r.DailyDrop != nil && s.DayChange != nil {
 		add("daily_drop", "单日大跌", true, *s.DayChange <= *r.DailyDrop, fmt.Sprintf("%s 单日 %s（阈值 %s）", s.AsOf, pct(*s.DayChange), pct(*r.DailyDrop)))
 	}
 	if r.Drawdown != nil {
-		add("drawdown", "回撤", true, s.Drawdown <= *r.Drawdown, fmt.Sprintf("较5年高点 %s（阈值 %s）", pct(s.Drawdown), pct(*r.Drawdown)))
+		add("drawdown", "回撤", true, s.Drawdown <= *r.Drawdown, fmt.Sprintf("较 5 年高点 %s（阈值 %s）", pct(s.Drawdown), pct(*r.Drawdown)))
 	}
 	if r.FCFYield != nil && s.FCFYield != nil {
 		add("fcf_yield", "FCF 收益率", true, *s.FCFYield >= *r.FCFYield, fmt.Sprintf("正常化 FCF 收益率 %s ≥ %s", pct(*s.FCFYield), pct(*r.FCFYield)))

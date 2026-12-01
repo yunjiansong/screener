@@ -4,15 +4,18 @@ import { useEffect, useState } from "react";
 // 首屏前先套用一次，避免刷新时闪一下另一种颜色。
 export type ThemeMode = "system" | "light" | "dark";
 const KEY = "theme";
-const mq = window.matchMedia("(prefers-color-scheme: dark)");
+const hasDOM = typeof window !== "undefined";
+const mq = hasDOM ? window.matchMedia("(prefers-color-scheme: dark)") : null;
 
 function stored(): ThemeMode {
+  if (!hasDOM) return "system";
   const v = localStorage.getItem(KEY);
   return v === "light" || v === "dark" ? v : "system";
 }
 
 function apply(mode: ThemeMode) {
-  const dark = mode === "dark" || (mode === "system" && mq.matches);
+  if (!hasDOM) return;
+  const dark = mode === "dark" || (mode === "system" && !!mq?.matches);
   document.documentElement.dataset.theme = dark ? "dark" : "light";
 }
 
@@ -22,7 +25,7 @@ export function ThemeToggle() {
     apply(mode);
     if (mode === "system") localStorage.removeItem(KEY);
     else localStorage.setItem(KEY, mode);
-    if (mode !== "system") return;
+    if (mode !== "system" || !mq) return;
     const on = () => apply("system");
     mq.addEventListener("change", on);
     return () => mq.removeEventListener("change", on);

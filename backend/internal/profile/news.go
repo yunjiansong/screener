@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"stockscreener/internal/fetch"
@@ -27,16 +28,57 @@ const (
 // wikiTitles finds the company's Wikidata item by SEC CIK, or by its NYSE/Nasdaq ticker,
 // and returns its Chinese and English Wikipedia article titles ("" when absent).
 func wikiTitles(ctx context.Context, wc *fetch.Client, co Company) (zh, en string, err error) {
+	zh, en, _, err = wikiItem(ctx, wc, co)
+	return zh, en, err
+}
+
+type wikiIDs struct {
+	zh, en, item string
+	err          error
+	done         chan struct{}
+}
+
+var (
+	wikiMu       sync.Mutex
+	wikiInFlight = map[int]*wikiIDs{}
+)
+
+// wikiItem is wikiTitles plus the Wikidata item id (e.g. "Q343877"). The profile's parts ask
+// at the same time; they share one query so Wikidata isn't hit repeatedly for the same company.
+func wikiItem(ctx context.Context, wc *fetch.Client, co Company) (zh, en, item string, err error) {
+	wikiMu.Lock()
+	w := wikiInFlight[co.CIK]
+	if w == nil {
+		w = &wikiIDs{done: make(chan struct{})}
+		wikiInFlight[co.CIK] = w
+		wikiMu.Unlock()
+		w.zh, w.en, w.item, w.err = queryWikiItem(ctx, wc, co)
+		close(w.done)
+		wikiMu.Lock()
+		delete(wikiInFlight, co.CIK)
+		wikiMu.Unlock()
+	} else {
+		wikiMu.Unlock()
+		select {
+		case <-w.done:
+		case <-ctx.Done():
+			return "", "", "", ctx.Err()
+		}
+	}
+	return w.zh, w.en, w.item, w.err
+}
+
+func queryWikiItem(ctx context.Context, wc *fetch.Client, co Company) (zh, en, item string, err error) {
 	ticker := strings.ReplaceAll(co.Ticker, `"`, "")
-	q := fmt.Sprintf(`SELECT ?zh ?en WHERE {
+	q := fmt.Sprintf(`SELECT ?item ?zh ?en WHERE {
   { ?item wdt:P5531 "%010d" } UNION { ?item p:P414 ?s . ?s ps:P414 ?ex ; pq:P249 "%s" . VALUES ?ex { %s %s } }
   OPTIONAL { ?zh schema:about ?item ; schema:isPartOf <https://zh.wikipedia.org/> . }
   OPTIONAL { ?en schema:about ?item ; schema:isPartOf <https://en.wikipedia.org/> . }
 } LIMIT 5`, co.CIK, ticker, wdNYSE, wdNasdaq)
 	body, err := wc.Get(ctx, "https://query.wikidata.org/sparql?format=json&query="+url.QueryEscape(q),
-		fmt.Sprintf("profile/wikidata2-%d.json", co.CIK), 30*24*time.Hour)
+		fmt.Sprintf("profile/wikidata3-%d.json", co.CIK), 30*24*time.Hour)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	var res struct {
 		Results struct {
@@ -44,7 +86,7 @@ func wikiTitles(ctx context.Context, wc *fetch.Client, co Company) (zh, en strin
 		} `json:"results"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	title := func(page string) string {
 		if page == "" {
@@ -60,8 +102,11 @@ func wikiTitles(ctx context.Context, wc *fetch.Client, co Company) (zh, en strin
 		if en == "" {
 			en = title(b["en"].Value)
 		}
+		if item == "" {
+			item = title(b["item"].Value)
+		}
 	}
-	return zh, en, nil
+	return zh, en, item, nil
 }
 
 // wiki returns the intro of the company's Chinese Wikipedia article in Simplified Chinese.

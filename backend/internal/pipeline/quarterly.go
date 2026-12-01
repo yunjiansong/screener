@@ -21,12 +21,12 @@ var quarterTypes = []string{"TotalRevenue", "GrossProfit", "OperatingIncome", "N
 	"CapitalExpenditure", "FreeCashFlow", "CashCashEquivalentsAndShortTermInvestments", "CurrentDebt", "LongTermDebt",
 	"StockholdersEquity"}
 
-func yahooTTM(ctx context.Context, yc *yahoo.Client, c *model.Company) (*model.Year, error) {
+func yahooTTM(ctx context.Context, yc *yahoo.Client, c *model.Company, maxAge time.Duration) (*model.Year, error) {
 	if len(c.Years) == 0 {
 		return nil, fmt.Errorf("no annual data")
 	}
 	fy := c.Years[len(c.Years)-1]
-	q, err := yc.Quarterly(ctx, c.Ticker, quarterTypes)
+	q, err := yc.Quarterly(ctx, c.Ticker, quarterTypes, maxAge)
 	if err != nil {
 		return nil, err
 	}

@@ -1,22 +1,26 @@
 import { ThemeToggle } from "./theme";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { alertsApi, api, Check, Evaluation, FalsifyRule, Judgement, JudgementInput, NewsItem, Verdict, hintLabel, money, pct, stanceLabel, verdictLabel, verdicts } from "./api";
+import { alertsApi, api, Check, Evaluation, FalsifyRule, Judgement, JudgementInput, NewsItem, Verdict, hintLabel, humanCheckName, money, pct, stanceLabel, verdictLabel, verdicts } from "./api";
 import { LineChart } from "./LineChart";
+import { SmaPanel } from "./Trend";
 import { CompanyProfile, News, useProfile } from "./Profile";
 import { ProMetrics } from "./Metrics";
 import { AIDiagnosisCard, useDiagnoses } from "./AI";
 import { FalsifyRules } from "./Falsify";
-import { AIBrief, AIPicture, JudgementPoints, Kpis, MarketSentiment, PeerCompare, aiPicture, ruleText, sameRule, sentimentSummary, usePeers } from "./DetailParts";
+import { AIBrief, AIPicture, JudgementPoints, Kpis, MarketSentiment, PeerCompare, agreeText, aiPicture, ruleText, sameRule, sentimentSummary, usePeers } from "./DetailParts";
+export { JudgementPoints };
 import { md } from "./Home";
 import { SafetyMargin, mosSummary, scenarios, useValueParams, usd } from "./Value";
 import { CheapCauses, rankedCauses } from "./Causes";
 import { Analysis, Profile } from "./api";
 import { SkillPanel, skillLine, useSkillRuns } from "./Skills";
+import { MoatCard } from "./Moat";
+import { HoldingsCard } from "./Holdings";
 
 const layerTitles: Record<number, string> = {
-  1: "质量：基本面与护城河的痕迹",
-  2: "价格错位：跌得多、估值低、基本面没坏",
-  3: "凸性：下行有限、上行大",
+  1: "经营质量 · 现金流造血与资本回报",
+  2: "估值错位 · 股价深跌而基本面稳健",
+  3: "凸性赔率 · 上行修复远大于下行压力",
 };
 
 interface Props {
@@ -47,10 +51,28 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
   const [error, setError] = useState("");
   const [msg, setMsg] = useState("");
   const [saving, setSaving] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshStatus, setRefreshStatus] = useState("");
+  const refresh = async () => {
+    if (!e || refreshing) return;
+    setRefreshing(true);
+    setRefreshStatus("");
+    try {
+      const r = await api.refreshCompany(ticker);
+      setE({ ...r.evaluation, nameZh: e.nameZh });
+      const period = r.evaluation.ttm?.at(-1) ?? r.evaluation.years.at(-1);
+      const quote = r.source ? ` · 行情来源 ${r.source === "nasdaq" ? "Nasdaq" : "Yahoo"}` : "";
+      setRefreshStatus(`${new Date(r.checkedAt).toLocaleString()} 已检查 · ${r.evaluation.ttm?.length ? "TTM" : "年报"} 截至 ${period?.end}${quote}${r.warning ? " · " + r.warning : ""}`);
+    } catch (err) {
+      setRefreshStatus(String((err as Error).message ?? err));
+    } finally {
+      setRefreshing(false);
+    }
+  };
   const prof = useProfile(ticker);
   const ai = useDiagnoses(ticker);
   const pic = aiPicture(ai);
-  const peers = usePeers(ticker);
+  const peers = usePeers(ticker, e);
   const vp = useValueParams(ticker);
   const sr = useSkillRuns(ticker);
   const [folds, setFolds] = useFolds();
@@ -79,10 +101,10 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
     scrollTo(0, 0);
   }, [ticker]);
 
-  // Browser tab: "LULU · CareySon的视角的专家选股系统"; restored on leaving the page.
+  // Browser tab: "LULU · CareySon 选股系统"; restored on leaving the page.
   useEffect(() => {
     const prev = document.title;
-    document.title = `${ticker}${e?.nameZh ? ` ${e.nameZh}` : e?.name ? ` ${e.name}` : ""} · CareySon的视角的专家选股系统`;
+    document.title = `${ticker}${e?.nameZh ? ` ${e.nameZh}` : e?.name ? ` ${e.name}` : ""} · CareySon 选股系统`;
     return () => {
       document.title = prev;
     };
@@ -188,6 +210,11 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
         {e && (
           <>
             <Header e={e} judgement={judgement} />
+            <div className="quarterly-refresh">
+              <button className="btn" disabled={refreshing} onClick={refresh}>{refreshing ? "正在更新…" : "更新最新数据"}</button>
+              <span className="small muted" role="status">{refreshStatus || "检查最新财报与行情。TTM 随新报告披露而更新。"}</span>
+            </div>
+            <MoatCard ticker={ticker} ai={ai} />
             <EstimateBanner e={e} />
             {(() => {
               const v = e.analysis?.value;
@@ -205,49 +232,50 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
                   <div className="body">
                     <div className="main">
                       <JudgementPoints e={e} ai={pic} causes={e.valuation ? causes : []} sc={sc} iv={mos?.iv ?? null} onAllCauses={openCauses} />
-                      {e.valuation ? <Charts e={e} news={prof.profile?.news ?? []} /> : <div className="card empty">未通过质量层的公司不抓行情，没有股价与估值数据</div>}
+                      {e.valuation ? <Charts e={e} news={prof.profile?.news ?? []} /> : <div className="card empty">未过 L1 质量层，未拉取行情与估值</div>}
                       <Evidence e={e} imputed={sc?.imputed ?? false} />
                       {e.valuation && <PeerCompare ticker={e.ticker} d={peers} />}
+                      <HoldingsCard profile={prof.profile} error={prof.error} />
                       <Financials e={e} onRefreshed={() => api.company(ticker).then((r) => setE(r.evaluation))} />
                       <div className="card folds">
-                        <div className="folds-cap">以下默认折叠，每张只显示一行摘要 · 展开状态会记住</div>
+                        <div className="folds-cap">深度研判工具箱 · 按需展开，阅读偏好自动记忆</div>
                         {e.valuation && (() => {
                           const top = causes.filter((h) => h.rank >= 2).slice(0, 3);
                           const traps = top.filter((h) => h.kind === "trap").length;
                           return (
-                            <Fold id="causes" title="原因排查" {...fold("causes")}
-                              summary={top.length ? top.map((h) => h.label).join("、") : "没有特别突出的原因"}
-                              tag={`${causes.filter((h) => h.level === "high").length} 项较可能 · 共 ${causes.length} 项`} tone={traps > top.length / 2 ? "bad" : ""}>
+                            <Fold id="causes" title="低价归因" {...fold("causes")}
+                              summary={top.length ? top.map((h) => h.label).join("、") : "数据层面暂无单一主因"}
+                              tag={`${causes.filter((h) => h.level === "high").length} 项高度吻合 · 共 ${causes.length} 项`} tone={traps > top.length / 2 ? "bad" : ""}>
                               <CheapCauses e={e} profile={prof.profile ?? null} ai={pic.latest} peers={peers} />
                             </Fold>
                           );
                         })()}
-                        <Fold id="news" title="近期新闻" {...fold("news")} {...newsLine(prof.profile)}>
+                        <Fold id="news" title="近期动态" {...fold("news")} {...newsLine(prof.profile)}>
                           <News profile={prof.profile} error={prof.error} />
                         </Fold>
-                        <Fold id="mood" title="市场情绪" {...fold("mood")} summary={sentimentSummary(prof.profile ?? null, pic, e).text} tag={sentimentSummary(prof.profile ?? null, pic, e).tag} tone={sentimentSummary(prof.profile ?? null, pic, e).tone}>
+                        <Fold id="mood" title="资金与舆情" {...fold("mood")} summary={sentimentSummary(prof.profile ?? null, pic, e).text} tag={sentimentSummary(prof.profile ?? null, pic, e).tag} tone={sentimentSummary(prof.profile ?? null, pic, e).tone}>
                           <MarketSentiment e={e} profile={prof.profile} ai={ai} pic={pic} />
                         </Fold>
                         {e.analysis && (
-                          <Fold id="pro" title="专业指标" {...fold("pro")} {...proLine(e.analysis)}>
+                          <Fold id="pro" title="财务体检" {...fold("pro")} {...proLine(e.analysis)}>
                             <ProMetrics a={e.analysis} />
                           </Fold>
                         )}
                         {e.analysis?.value && mos && (
-                          <Fold id="mos" title="安全边际明细" {...fold("mos")} summary={mos.text}
-                            tag={mos.buy == null ? "" : mos.below ? `现价低于买入价 ${usd(mos.buy)}` : `买入价 ${usd(mos.buy)}`} tone={mos.below ? "good" : ""} est={sc?.imputed}>
+                          <Fold id="mos" title="安全边际" {...fold("mos")} summary={mos.text}
+                            tag={mos.buy == null ? "" : mos.below ? `已在买点内（≤ ${usd(mos.buy)}）` : `理想买点 ${usd(mos.buy)}`} tone={mos.below ? "good" : ""} est={sc?.imputed}>
                             <SafetyMargin e={e} v={e.analysis.value} ai={pic.latest} vp={vp} />
                           </Fold>
                         )}
-                        <Fold id="skills" title="Skills 分析" {...fold("skills")} {...skillLine(sr)} tone={sr.pending.length ? "warn" : ""}>
+                        <Fold id="skills" title="自定视角" {...fold("skills")} {...skillLine(sr)} tone={sr.pending.length ? "warn" : ""}>
                           <SkillPanel ticker={e.ticker} sr={sr} />
                         </Fold>
-                        <Fold id="ai" title="AI 诊断" {...fold("ai")} {...aiLine(pic, ai.pending.filter((p) => p.kind !== "xpulse").length)}>
+                        <Fold id="ai" title="AI 会诊" {...fold("ai")} {...aiLine(pic, ai.pending.filter((p) => p.kind !== "xpulse").length)}>
                           <AIBrief ai={ai} pic={pic} rules={draft.falsifyRules} onToggleRule={toggleRule}>
                             <AIDiagnosisCard ticker={e.ticker} ai={ai} />
                           </AIBrief>
                         </Fold>
-                        <Fold id="ov" title="公司概况" {...fold("ov")} summary={firstSentence(prof.profile?.summary) || (prof.profile ? "没有找到业务简介" : "加载中…")} tag="">
+                        <Fold id="ov" title="生意概览" {...fold("ov")} summary={firstSentence(prof.profile?.summary) || (prof.profile ? "暂无业务简介" : "正在调取年报与百科…")} tag="">
                           <CompanyProfile fx={prof.profile?.revenue?.currency === e.currency ? e.fx : undefined} profile={prof.profile} error={prof.error} defaultOpen />
                         </Fold>
                       </div>
@@ -255,19 +283,19 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
               <aside className="card side" ref={sideRef}>
                 <div className="sec head-sec">
                   <div className="l4">
-                    <b>L4 你的判断</b>
+                    <b>L4 投资研究判断</b>
                     <span>{savedLabel}</span>
                   </div>
-                  <div className="q">是外部原因，还是公司自己变坏了？</div>
+                  <div className="q">当前低估值源于外部错杀，还是基本面恶化？</div>
                 </div>
                 <div className="side-scroll">
                 <div className="sec">
-                  <div className="cap">系统线索 · 按类型合并</div>
+                  <div className="cap">系统客观线索</div>
                   <Signals e={e} />
                 </div>
                 <div className="sec">
                   <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    <div className="cap">结论</div>
+                    <div className="cap">研究结论（快捷键 1–5）</div>
                     <div className="decisions" role="radiogroup" aria-label="结论">
                       {verdicts.map((v, i) => (
                         <button key={v} role="radio" aria-checked={draft.verdict === v} className={`decision ${draft.verdict === v ? `on v-${v}` : ""}`} onClick={() => pick(v)}>
@@ -277,35 +305,35 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
                       ))}
                     </div>
                   </div>
-                  <Field label="市场在担心什么？" placeholder="一句话写清空头逻辑" value={draft.worry} onChange={(worry) => setDraft({ ...draft, worry })} />
-                  <Field label="为什么你认为是暂时的 / 外部的？" placeholder="证据，而不是感觉" value={draft.why} onChange={(why) => setDraft({ ...draft, why })} />
+                  <Field label="市场核心担忧" placeholder="空头最担心的基本面风险是什么？当前股价隐含了怎样悲观的预期？" value={draft.worry} onChange={(worry) => setDraft({ ...draft, worry })} />
+                  <Field label="错杀与修复依据" placeholder="有哪些可验证的商业事实或财务证据，说明当前压力属于阶段性扰动而非永久衰退？" value={draft.why} onChange={(why) => setDraft({ ...draft, why })} />
                   <div className="field">
-                    <span className="field-row">什么事实出现就说明你错了？<small className="muted">可从 AI「行动前要核实」采纳</small></span>
+                    <span className="field-row">证伪条件（风险红线）<small className="muted">可从 AI 诊断一键采纳</small></span>
                     {draft.falsifyRules.length > 0 && (
                       <div className="rtags">
                         {draft.falsifyRules.map((r, i) => (
-                          <span key={i} className="rtag" title={r.note || "每次数据或股价更新时自动检查"}>
+                          <span key={i} className="rtag" title={r.note || "每次财报与股价更新时自动核对"}>
                             {ruleText(r)}
                             <button aria-label="删除" onClick={() => setDraft({ ...draft, falsifyRules: draft.falsifyRules.filter((_, k) => k !== i) })}>×</button>
                           </span>
                         ))}
                       </div>
                     )}
-                    <textarea rows={2} placeholder="可观察、可证伪的条件" value={draft.falsify} onChange={(ev) => setDraft({ ...draft, falsify: ev.target.value })} />
+                    <textarea rows={2} placeholder="未来出现什么可观察的事实或财务指标变化，即说明上述错杀逻辑不成立？" value={draft.falsify} onChange={(ev) => setDraft({ ...draft, falsify: ev.target.value })} />
                     {editRules ? (
                       <FalsifyRules rules={draft.falsifyRules} onChange={(falsifyRules) => setDraft({ ...draft, falsifyRules })} />
                     ) : (
-                      <button className="link small" onClick={() => setEditRules(true)}>+ 添加 / 编辑量化条件（自动检查并提醒）</button>
+                      <button className="link small" onClick={() => setEditRules(true)}>+ 添加量化证伪阈值（数据触发自动提醒）</button>
                     )}
                   </div>
-                  {draft.note && <Field label="旧笔记" value={draft.note} onChange={(note) => setDraft({ ...draft, note })} />}
+                  {draft.note && <Field label="补充研究笔记" value={draft.note} onChange={(note) => setDraft({ ...draft, note })} />}
                   <div className="field">
-                    <span>下次复查</span>
+                    <span>下次复盘日期</span>
                     <div className="review-row">
                       <input type="date" value={draft.reviewOn} onChange={(ev) => setDraft({ ...draft, reviewOn: ev.target.value })} />
                       {nextEarnings && (() => {
                         const after = new Date(Date.parse(nextEarnings) + 864e5).toLocaleDateString("sv");
-                        return <button className={`quick ${draft.reviewOn === after ? "on" : ""}`} onClick={() => setDraft({ ...draft, reviewOn: after })} title={`下次财报预计 ${nextEarnings}，复查定在次日`}>财报后 {md(after)}</button>;
+                        return <button className={`quick ${draft.reviewOn === after ? "on" : ""}`} onClick={() => setDraft({ ...draft, reviewOn: after })} title={`下次财报预计 ${nextEarnings}，将复盘设在财报次日`}>财报次日 {md(after)}</button>;
                       })()}
                     </div>
                   </div>
@@ -315,20 +343,20 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
                       else await alertsApi.unwatch(e.cik);
                       setWatching(ev.target.checked);
                     }} />
-                    <span>加入观察列表，复查日与证伪触发时邮件提醒{watching && <> · <a href="#/watch">提醒设置</a></>}</span>
+                    <span>纳入观察列表（复盘到期与证伪条件触发时发信提醒）{watching && <> · <a href="#/watch">管理规则</a></>}</span>
                   </label>
                   {msg && <div className="msg">{msg}</div>}
                 </div>
                 </div>
                 <div className="actions">
-                  <button className="btn" disabled={saving} onClick={save}>保存</button>
+                  <button className="btn" disabled={saving} onClick={save}>保存记录</button>
                   <button className="btn primary" disabled={saving || order.length < 2} title="⌘/Ctrl + Enter" onClick={async () => (await saveRef.current()) && step(1)}>
                     保存并看下一家 →
                   </button>
                 </div>
                 <p className="snapnote">
-                  保存时冻结当时股价{e.valuation ? ` $${e.valuation.price.toFixed(2)}` : ""}、P/FCF、TTM 利润率、AI 结论与证伪条件；复查日自动对比最新数据。
-                  {judgement?.snapshot?.metrics?.price ? ` 上次保存：$${judgement.snapshot.metrics.price.toFixed(2)}${judgement.snapshot.ai ? ` · AI ${stanceLabel[judgement.snapshot.ai]}` : ""}` : ""}
+                  保存时自动记录快照（现价{e.valuation ? ` $${e.valuation.price.toFixed(2)}` : ""}、估值倍数、利润率与 AI 结论），供后续复盘对照。
+                  {judgement?.snapshot?.metrics?.price ? ` 上次快照：$${judgement.snapshot.metrics.price.toFixed(2)}${judgement.snapshot.ai ? ` · AI「${stanceLabel[judgement.snapshot.ai]}」` : ""}` : ""}
                 </p>
               </aside>
                   </div>
@@ -363,6 +391,8 @@ function Header({ e, judgement }: { e: Evaluation; judgement: Judgement | null }
       </div>
     );
   };
+  const v = e.valuation;
+  const mcap = v?.marketCapUsd;
   return (
     <div className="dhead">
       <div>
@@ -372,8 +402,19 @@ function Header({ e, judgement }: { e: Evaluation; judgement: Judgement | null }
           <span>{e.name}</span>
         </div>
         <div className="meta">
-          {[e.sector, e.industry].filter(Boolean).join(" / ") || "行业未知"} · 报告币种 {e.currency}
-          {e.fx ? `，估值统一换算为 USD（1 USD = ${e.fx.toFixed(2)} ${e.currency}，筛选时的最新汇率；历史 P/FCF 按当期汇率；财务金额按各项标注币种）` : ""} · {e.taxonomy === "ifrs-full" ? "IFRS" : "US GAAP"} · 财务数据{" "}
+          {[e.sector, e.industry].filter(Boolean).join(" / ") || "行业未知"}
+          {mcap != null && mcap > 0 && (
+            <>
+              {" · "}
+              <span className="meta-mcap" title={v?.marketCapEstimated ? "按股价 × 股数估算" : "Yahoo 市值，按现价调整"}>
+                市值 {money(mcap)}
+                {v?.marketCapEstimated ? "（估）" : ""}
+              </span>
+            </>
+          )}
+          {v?.price != null && Number.isFinite(v.price) && <> · 现价 ${v.price.toFixed(2)}</>}
+          {" · "}报告币种 {e.currency}
+          {e.fx ? `（1 USD = ${e.fx.toFixed(2)} ${e.currency}，估值折算美元）` : ""} · {e.taxonomy === "ifrs-full" ? "IFRS" : "US GAAP"} · 财报{" "}
           {e.ttm?.length ? `截至 ${e.ttm[e.ttm.length - 1].end}（季报）` : `截至 ${e.years[e.years.length - 1]?.end}（年报）`} ·{" "}
           <a href={`https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=${e.cik}&type=10-K`} target="_blank" rel="noreferrer">
             SEC 申报
@@ -387,7 +428,7 @@ function Header({ e, judgement }: { e: Evaluation; judgement: Judgement | null }
         {judgement?.verdict ? (
           <div className={`pill v-${judgement.verdict}`}><span>●</span><span>L4 {verdictLabel[judgement.verdict]}</span></div>
         ) : (
-          <div className="pill l4"><span>○</span><span>L4 待你判断</span></div>
+          <div className="pill l4"><span>○</span><span>L4 待判断</span></div>
         )}
       </div>
     </div>
@@ -437,6 +478,7 @@ function Charts({ e, news }: { e: Evaluation; news: NewsItem[] }) {
         format={(n) => `${n >= 10 ? n.toFixed(0) : n.toFixed(1)}x`}
         refLines={[...(v.median != null ? [{ value: v.median, label: "中位" }] : []), ...(v.p10 != null ? [{ value: v.p10, label: "P10" }] : [])]}
       />
+      <SmaPanel ticker={e.ticker} />
     </div>
   );
 }
@@ -449,8 +491,8 @@ function Evidence({ e, imputed }: { e: Evaluation; imputed: boolean }) {
   return (
     <div className="card">
       <div className="card-head">
-        <strong>筛选证据</strong>
-        <span>趋势规则：毛利率、收入增速、营业利润率、FCF 利润率对比 5 年历史（只预警，不淘汰）· 折叠时只显示预警与未通过项</span>
+        <strong>三关筛选证据</strong>
+        <span>默认仅展示边际预警与未过线项 · 点击各层可展开全部指标</span>
       </div>
       {[1, 2, 3].map((n) => {
         const checks = e.checks.filter((c) => c.layer === n);
@@ -482,14 +524,20 @@ function Evidence({ e, imputed }: { e: Evaluation; imputed: boolean }) {
             </button>
             {shown.length > 0 && (
               <div className="rows">
-                {shown.map(({ c, s }) => (
-                  <div key={c.name} className={`crow ${s}`}>
-                    <span className="ic" aria-label={{ p: "通过", w: "临界", f: "未通过", n: "未计入" }[s]}>{icons[s]}</span>
-                    <span className="lbl">{c.layer === 3 && c.name === "上行空间" && e.valuation?.target != null ? `上行空间（回到 ${e.valuation.target.toFixed(0)}x）` : c.name}{c.name.startsWith("趋势") && <small className="newrule">趋势规则</small>}</span>
-                    <span className="val">{c.value}</span>
-                    <span className="th">{c.rule}</span>
-                  </div>
-                ))}
+                {shown.map(({ c, s }) => {
+                  const lbl = c.layer === 3 && (c.name === "上行空间" || c.name === "上行空间(估值修复)") && e.valuation?.target != null
+                    ? `估值修复上行空间（回到 ${e.valuation.target.toFixed(0)}x）`
+                    : humanCheckName(c.name);
+                  const val = c.value.replace(/([+-]?\d+(?:\.\d+)?)pp/g, (_, x: string) => `${Number(x) >= 0 ? "+" : "−"}${Math.abs(Number(x)).toFixed(1)} 个百分点`);
+                  return (
+                    <div key={c.name} className={`crow ${s}`}>
+                      <span className="ic" aria-label={{ p: "通过", w: "临界", f: "未通过", n: "未计入" }[s]}>{icons[s]}</span>
+                      <span className="lbl">{lbl}{c.name.startsWith("趋势") && <small className="newrule">边际趋势</small>}</span>
+                      <span className="val">{val}</span>
+                      <span className="th">{c.rule}</span>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -506,7 +554,7 @@ function Signals({ e }: { e: Evaluation }) {
     return (
       <div className="signal">
         <span className="chip neutral">{e.stage >= 3 ? "无线索" : "未入选"}</span>
-        <span>{e.stage >= 3 ? "系统没有发现明显线索，需要自己读财报和新闻" : `卡在 L${e.stage + 1} · ${stop?.name ?? ""}，系统未生成线索`}</span>
+        <span>{e.stage >= 3 ? "未触发系统风险线索" : `卡在 L${e.stage + 1} · ${stop?.name ?? ""}`}</span>
       </div>
     );
   }
@@ -538,8 +586,8 @@ function Financials({ e, onRefreshed }: { e: Evaluation; onRefreshed: () => Prom
   return (
     <div className="card" id="fin">
       <div className="card-head">
-        <strong>年度财务</strong>
-        <span>原币 {e.currency}{e.currency !== "USD" && e.currency !== "CNY" && e.currency !== "RMB" && e.fx && e.fx > 0 ? ` · 金额按筛选时汇率 1 美元 = ${e.fx} ${e.currency} 折算，非历史汇率` : ""} · 来自 SEC XBRL{latestTTM ? " · TTM = 截至最新季报的滚动 12 个月；利润率黄标 = 低于 5 年中位" : " · 无季报，仅年报"}{ys.some((y) => y.capexImputed) ? " · 「估」= 未标注资本开支，按历史资本开支/收入估算" : ""}</span>
+        <strong>历年财务与最新 TTM（滚动 12 个月）</strong>
+        <span>报告原币 {e.currency}{e.currency !== "USD" && e.currency !== "CNY" && e.currency !== "RMB" && e.fx && e.fx > 0 ? `（参考汇率 1 USD = ${e.fx} ${e.currency}）` : ""}{latestTTM ? " · 利润率标黄代表低于自身 5 年中位水平" : " · 仅披露年报"}{ys.some((y) => y.capexImputed) ? " · 估 = 按历史比例估算资本开支" : ""}</span>
       </div>
       <div className="fin">
         <div className="inner">
@@ -548,7 +596,7 @@ function Financials({ e, onRefreshed }: { e: Evaluation; onRefreshed: () => Prom
             <span className="strong">FCF</span>
             <span>
               {fcfMarginOdd && (
-                <span className="chip warn" title="近 3 年有 FCF 利润率 > 30%。含贷款 / 存款业务（如电商的金融科技板块）时，经营现金流会混入贷款与存款变动，FCF 可能被高估">
+                <span className="chip warn" title="近 3 年有 FCF 利润率 > 30%；若含信贷/存款业务，OCF 可能失真">
                   数据待核
                 </span>
               )}{" "}
@@ -612,7 +660,7 @@ function QuarterlyRefresh({ e, onRefreshed }: { e: Evaluation; onRefreshed: () =
         {state === "busy" ? "拉取中…" : yahoo ? "重新拉取最新季报（Yahoo）" : "拉取最新季报（Yahoo）"}
       </button>
       <span className="small muted">
-        {state && state !== "busy" ? state : "用 Yahoo 最近 4 个季度相加得到最新 12 个月，并按它重新评估这家公司"}
+        {state && state !== "busy" ? state : "用 Yahoo 近 4 季相加补齐 TTM 并重算估值"}
       </span>
     </div>
   );
@@ -682,8 +730,9 @@ function aiLine(pic: AIPicture, running: number) {
   const head = pic.rollup ?? pic.latest[0];
   if (!head) return { summary: running ? "诊断中…" : "还没有 AI 诊断", tag: running ? "诊断中" : "", tone: "" };
   const st = pic.stance;
+  const ag = agreeText(pic.agree, pic.latest.length);
   return {
-    summary: `${pic.latest.length ? `${pic.agree}/${pic.latest.length} 模型一致 · ` : ""}${head.result.summary}`,
+    summary: `${ag ? `${ag} · ` : ""}${head.result.summary}`,
     tag: `${running ? "诊断中 · " : ""}${st ? stanceLabel[st] : "—"}`,
     tone: st === "mispriced" ? "good" : st === "trap" ? "bad" : st === "unclear" ? "warn" : "",
   };
@@ -697,8 +746,8 @@ function EstimateBanner({ e }: { e: Evaluation }) {
   return (
     <div className="est-banner">
       <em className="est">估</em>
-      <span>{label} 的资本开支未在 XBRL 中单列，按该公司历史资本开支 / 收入中位数估算。凡依赖 FCF 的数字（P/FCF、反向 DCF、内在价值、凸性）均带「估」标记。</span>
-      <a href="#fin" onClick={(ev) => { ev.preventDefault(); document.getElementById("fin")?.scrollIntoView({ behavior: "smooth" }); }}>看年度财务</a>
+      <span>{label} 资本开支未单列，按历史资本开支/收入中位估算；依赖 FCF 的指标均带「估」标记。</span>
+      <a href="#fin" onClick={(ev) => { ev.preventDefault(); document.getElementById("fin")?.scrollIntoView({ behavior: "smooth" }); }}>看财务表</a>
     </div>
   );
 }

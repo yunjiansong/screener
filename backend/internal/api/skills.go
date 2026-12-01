@@ -141,7 +141,7 @@ func (s *Server) runSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.AI.EnqueueSkill(cik, ticker, id, engine) {
-		http.Error(w, "这个 skill 已经在排队或进行中", http.StatusConflict)
+		http.Error(w, "该模板已在排队或运行中", http.StatusConflict)
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)

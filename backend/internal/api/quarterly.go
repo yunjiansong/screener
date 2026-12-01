@@ -12,6 +12,38 @@ import (
 	"stockscreener/internal/screen"
 )
 
+func (s *Server) singleRefresh(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ticker := strings.ToUpper(r.PathValue("ticker"))
+		if _, busy := s.refreshing.LoadOrStore(ticker, true); busy {
+			http.Error(w, "该公司正在更新，请稍后重试", http.StatusConflict)
+			return
+		}
+		defer s.refreshing.Delete(ticker)
+		next(w, r)
+	}
+}
+
+func (s *Server) refreshCompany(w http.ResponseWriter, r *http.Request) {
+	runID, prev, ok := s.latestEvaluation(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	e, source, warning, err := pipeline.RefreshCompany(ctx, s.cfg, s.pc.SEC, prev)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	if err := s.st.ReplaceEvaluation(runID, e); err != nil {
+		fail(w, err)
+		return
+	}
+	s.peers.reset()
+	writeJSON(w, map[string]any{"evaluation": e, "source": source, "warning": warning, "checkedAt": time.Now().UTC()})
+}
+
 // refreshQuarterly: POST /api/companies/{ticker}/quarterly. A foreign filer's latest TTM from
 // Yahoo quarterly figures, re-evaluated into the latest run; later screens keep doing it.
 func (s *Server) refreshQuarterly(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +108,7 @@ func (s *Server) refreshPrice(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
-	e, err := pipeline.RefreshPrice(ctx, s.cfg, prev)
+	e, src, err := pipeline.RefreshPrice(ctx, s.cfg, prev)
 	if errors.Is(err, pipeline.ErrNoValuation) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
@@ -90,7 +122,7 @@ func (s *Server) refreshPrice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.peers.reset()
-	out := map[string]any{"stage": e.Stage, "prevStage": prev.Stage}
+	out := map[string]any{"stage": e.Stage, "prevStage": prev.Stage, "source": src}
 	if v := e.Valuation; v != nil {
 		out["price"] = v.Price
 	}

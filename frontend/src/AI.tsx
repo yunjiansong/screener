@@ -55,12 +55,15 @@ function Meta({ d }: { d: DiagnosisRow }) {
 }
 
 // Shared state for a company's AI history: loads, polls while something is queued, requests runs.
+type UIJob = PendingJob & { submitting?: boolean };
+
 export function useDiagnoses(ticker: string) {
   const [items, setItems] = useState<DiagnosisRow[] | null>(null);
   const [pending, setPending] = useState<PendingJob[]>([]);
+  const [submitting, setSubmitting] = useState<UIJob[]>([]);
   const [error, setError] = useState("");
   const load = useCallback(() => {
-    aiApi
+    return aiApi
       .list(ticker)
       .then((r) => {
         setItems(r.items);
@@ -68,27 +71,33 @@ export function useDiagnoses(ticker: string) {
       })
       .catch((e) => setError(String(e.message ?? e)));
   }, [ticker]);
-  useEffect(load, [load]);
+  useEffect(() => { void load(); }, [load]);
   useEffect(() => {
     if (!pending.length) return;
     const t = setInterval(load, 5000);
     return () => clearInterval(t);
   }, [pending.length, load]);
   const request = async (kind: AIKind, engine?: EngineName) => {
+    const job: UIJob = { kind, engine: engine ?? "codex", active: false, submitting: true };
+    setSubmitting(p => [...p, job]);
     setError("");
     try {
       await aiApi.request(ticker, kind, engine);
-      setPending((p) => [...p, { kind, engine: engine ?? "codex", active: false }]);
+      setPending(p => [...p, { kind, engine: engine ?? "codex", active: false }]);
+      await load();
     } catch (e) {
       setError(String((e as Error).message));
+    } finally {
+      setSubmitting(p => p.filter(j => j !== job));
     }
   };
   const remove = async (id: number) => {
     await aiApi.remove(id);
     load();
   };
-  const has = (kind: AIKind, engine?: EngineName) => pending.some((p) => p.kind === kind && (!engine || p.engine === engine));
-  return { items, pending, error, request, remove, has };
+  const jobs = [...pending, ...submitting.filter(j => !pending.some(p => p.kind === j.kind && p.engine === j.engine))];
+  const has = (kind: AIKind, engine?: EngineName) => jobs.some((p) => p.kind === kind && (!engine || p.engine === engine));
+  return { items, pending: jobs, error, request, remove, has };
 }
 
 export function useStatus() {
@@ -99,17 +108,26 @@ export function useStatus() {
   return status;
 }
 
-function Running({ jobs }: { jobs: PendingJob[] }) {
+export function Running({ jobs }: { jobs: UIJob[] }) {
+  const [elapsed, setElapsed] = useState(0);
+  const busy = jobs.length > 0;
+  useEffect(() => {
+    setElapsed(0);
+    if (!busy) return;
+    const start = Date.now();
+    const timer = setInterval(() => setElapsed(Date.now() - start), 1000);
+    return () => clearInterval(timer);
+  }, [busy]);
   if (!jobs.length) return null;
   const what = { diagnosis: "诊断", rollup: "汇总", xpulse: "搜索 X" } as const;
   return (
-    <div className="ai-running">
+    <div className="ai-running" role="status" aria-live="polite">
       <span className="spinner" />
       <span>
         {jobs.map((j, i) => (
-          <span key={i} className="ai-job">{engineShort[j.engine]} {what[j.kind]}{j.active ? "中" : "排队中"}</span>
+          <span key={i} className="ai-job">{j.submitting ? "正在提交任务…" : `${engineShort[j.engine]} ${what[j.kind]}${j.active ? "中" : "排队中"}`}</span>
         ))}
-        <span className="muted">· 每项通常 1–5 分钟，可以离开本页，结果会自动保存</span>
+        <span className="muted">· 已等 {secs(elapsed)} · 每 5 秒刷新，离开本页也会保存</span>
       </span>
     </div>
   );
@@ -126,19 +144,19 @@ function DiagnosisView({ d }: { d: DiagnosisRow<DiagnosisResult> }) {
       </div>
       <Meta d={d} />
       <div className="ai-two">
-        <div className="ai-para"><h4>市场在担心什么</h4><p>{r.worry}</p></div>
+        <div className="ai-para"><h4>市场在怕什么</h4><p>{r.worry}</p></div>
         <div className="ai-para"><h4>是暂时 / 外部的吗</h4><p>{r.temporary}</p></div>
       </div>
       <div className="ai-two">
-        <List title="看多理由" items={r.bull} tone="good" />
-        <List title="看空理由" items={r.bear} tone="bad" />
+        <List title="看多依据" items={r.bull} tone="good" />
+        <List title="看空依据" items={r.bear} tone="bad" />
       </div>
       <div className="ai-two">
         <List title="证伪条件" items={r.falsify} />
         <List title="接下来盯什么" items={r.watch} />
       </div>
       {r.changeVsLast && r.changeVsLast !== "首次诊断" && <div className="ai-para"><h4>与上次相比</h4><p>{r.changeVsLast}</p></div>}
-      <List title="数据疑点（建议人工核对）" items={r.dataIssues} tone="warn" />
+      <List title="数据疑点" items={r.dataIssues} tone="warn" />
     </div>
   );
 }
@@ -154,14 +172,14 @@ function RollupView({ d }: { d: DiagnosisRow<RollupResult> }) {
         <b>{r.summary}</b>
       </div>
       <Meta d={d} />
-      <div className="ai-para"><h4>判断如何变化</h4><p>{r.trend}</p></div>
+      <div className="ai-para"><h4>判断演变</h4><p>{r.trend}</p></div>
       <div className="ai-two">
-        <List title="始终一致的判断" items={r.stable} />
-        <List title="发生变化的地方" items={r.shifts} />
+        <List title="共识要点" items={r.stable} />
+        <List title="变化之处" items={r.shifts} />
       </div>
       <div className="ai-two">
-        <List title="留给你判断的问题" items={r.open} tone="warn" />
-        <List title="行动前要核实" items={r.checklist} />
+        <List title="待判断" items={r.open} tone="warn" />
+        <List title="待核实" items={r.checklist} />
       </div>
     </div>
   );
@@ -217,7 +235,7 @@ export function AIDiagnosisCard({ ticker, ai }: { ticker: string; ai: ReturnType
     try {
       const text = await aiApi.prompt(ticker);
       await navigator.clipboard.writeText(text);
-      setCopyMsg(`已复制（${Math.round(text.length / 100) / 10}k 字），可粘贴到 ChatGPT / Gemini 等网页`);
+      setCopyMsg(`已复制（${Math.round(text.length / 100) / 10}k 字）`);
     } catch (e) {
       setCopyMsg("复制失败：" + String((e as Error).message));
     }
@@ -227,27 +245,26 @@ export function AIDiagnosisCard({ ticker, ai }: { ticker: string; ai: ReturnType
     <div className="card">
       <div className="card-head">
         <strong>AI 诊断</strong>
-        <span>多个模型给第二意见，不替你下结论 · 每次结果都会保存</span>
+        <span>多模型对比与历史</span>
       </div>
       <div className="ai-bar">
         <EnginePicker status={status} value={engine} onChange={setEngine} exclude={["grok"]} />
         <button className="btn primary" disabled={has("diagnosis", engine) || !engineOK} onClick={() => request("diagnosis", engine)}>
-          {has("diagnosis", engine) ? "诊断中…" : ok.some((d) => d.engine === engine) ? "用它重新诊断" : "用它诊断"}
+          {has("diagnosis", engine) ? "诊断中…" : ok.some((d) => d.engine === engine) ? "重新诊断" : "开始诊断"}
         </button>
         <button className="btn" disabled={ok.length < 2 || has("rollup")} onClick={() => request("rollup", engine)}
-          title={ok.length < 2 ? "至少 2 次成功的诊断才能汇总" : "让 AI 对比各模型与历次诊断，给出综合判断"}>
-          {has("rollup") ? "汇总中…" : `综合各模型（${ok.length}）`}
+          title={ok.length < 2 ? "至少 2 次成功诊断才能汇总" : "综合对比多模型与历次记录"}>
+          {has("rollup") ? "汇总中…" : `综合汇总（${ok.length}）`}
         </button>
-        <button className="btn" onClick={copyPrompt} title="不调用本机 AI，把数据整理成提示词复制到剪贴板">复制提示词</button>
+        <button className="btn" onClick={copyPrompt} title="复制完整数据与提示词">复制提示词</button>
         {copyMsg && <span className="small muted">{copyMsg}</span>}
       </div>
       {error && <p className="error">{error}</p>}
       <Running jobs={jobs} />
-      {lastErr?.error && !jobs.length && <p className="error small ai-err">最近一次{lastErr.kind === "rollup" ? "汇总" : "诊断"}失败（{engineShort[lastErr.engine]}，{when(lastErr.at)}）：{lastErr.error}</p>}
+      {lastErr?.error && !jobs.length && <p className="error small ai-err">上次{lastErr.kind === "rollup" ? "汇总" : "诊断"}失败（{engineShort[lastErr.engine]}，{when(lastErr.at)}）：{lastErr.error}</p>}
       {items && !ok.length && !jobs.length && (
         <p className="profile-loading">
-          还没有诊断。选一个模型点「用它诊断」：筛选证据、财务、专业指标、新闻、关注度、X 舆情和你的判断会一起交给它。
-          可以换几个模型各诊断一次，再点「综合各模型」看共识和分歧。
+          还没有诊断。选个引擎直接跑，多模型完成后可做综合汇总。
         </p>
       )}
 
@@ -255,16 +272,16 @@ export function AIDiagnosisCard({ ticker, ai }: { ticker: string; ai: ReturnType
         <div className="ai-verdict"><span className={`chip ${stanceChip[brief.result.stance] ?? "neutral"}`}>{stanceLabel[brief.result.stance]}</span><b>{brief.result.summary}</b></div>
         <p className="small muted">{latest.length} 个模型 · {Object.entries(tally).map(([k, n]) => `${stanceLabel[k as Stance]} ${n}`).join(" / ")}{latest.length > 1 ? Object.keys(tally).length === 1 ? " · 结论一致" : " · 存在分歧" : ""}</p>
         <Meta d={brief} />
-        {newerThanRollup > 0 && <p className="small muted">汇总后有新诊断；当前展示最新模型意见，可重新综合。</p>}
+        {newerThanRollup > 0 && <p className="small muted">汇总后有新诊断，当前显示最新模型结论，可重新汇总。</p>}
         <div className="ai-two">
-          <List title="留给你判断的问题" items={(brief.kind === "rollup" ? (brief.result as RollupResult).open : (brief.result as DiagnosisResult).watch)?.slice(0, 4)} tone="warn" />
-          <List title="行动前要核实" items={(brief.kind === "rollup" ? ((brief.result as RollupResult).checklist ?? []) : [...((brief.result as DiagnosisResult).falsify ?? []), ...((brief.result as DiagnosisResult).dataIssues ?? [])]).slice(0, 5)} />
+          <List title="待判断" items={(brief.kind === "rollup" ? (brief.result as RollupResult).open : (brief.result as DiagnosisResult).watch)?.slice(0, 4)} tone="warn" />
+          <List title="待核实" items={(brief.kind === "rollup" ? ((brief.result as RollupResult).checklist ?? []) : [...((brief.result as DiagnosisResult).falsify ?? []), ...((brief.result as DiagnosisResult).dataIssues ?? [])]).slice(0, 5)} />
         </div>
       </section>}
       <details className="ai-details"><summary>各模型详细分析与诊断记录（{diags.length} 次）</summary>
       {rollup && (
         <section className="ai-sec">
-          <h3 className="ai-h">① 综合判断{newerThanRollup > 0 && <span className="chip warn">之后又有 {newerThanRollup} 次新诊断，可重新综合</span>}</h3>
+          <h3 className="ai-h">综合汇总{newerThanRollup > 0 && <span className="chip warn">新增 {newerThanRollup} 次诊断，可重汇</span>}</h3>
           <RollupView d={rollup} />
         </section>
       )}
@@ -272,7 +289,7 @@ export function AIDiagnosisCard({ ticker, ai }: { ticker: string; ai: ReturnType
       {latest.length > 0 && (
         <section className="ai-sec">
           <h3 className="ai-h">
-            {rollup ? "②" : "①"} 各模型结论
+            各模型结论
             <span className="muted small">
               {latest.length} 个模型：{Object.entries(tally).map(([k, n]) => `${stanceLabel[k as keyof typeof stanceLabel] ?? k} ${n}`).join(" · ")}
               {Object.keys(tally).length === 1 && latest.length > 1 ? "（一致）" : Object.keys(tally).length > 1 ? "（有分歧）" : ""}
@@ -295,7 +312,7 @@ export function AIDiagnosisCard({ ticker, ai }: { ticker: string; ai: ReturnType
       {shown && (
         <section className="ai-sec">
           <h3 className="ai-h">
-            {rollup ? "③" : "②"} 详细分析
+            详细分析
             <span className="ai-tabs" role="tablist">
               {latest.map((d) => (
                 <button key={d.engine} role="tab" aria-selected={curTab === d.engine && !picked} className={curTab === d.engine && !picked ? "on" : ""}
@@ -359,24 +376,24 @@ export function XPulseCard({ ai }: { ai: ReturnType<typeof useDiagnoses> }) {
     <div className="card">
       <div className="card-head">
         <strong>X 舆情</strong>
-        <span>{has("xpulse") ? <><i className="spinner" /> 搜索中 / 排队中</> : "由 Grok 搜索 X 近 30 天的讨论 · 观点不是事实"}</span>
+        <span>{has("xpulse") ? <><i className="spinner" /> 搜索中 / 排队中</> : "Grok 搜近 30 天讨论"}</span>
       </div>
       <div className="ai-bar">
         <button className="btn primary" disabled={!grok?.available || has("xpulse")} onClick={() => request("xpulse", "grok")}>
-          {has("xpulse") ? "搜索中…" : ok.length ? "重新搜索" : "搜索 X 舆情"}
+          {has("xpulse") ? "搜索中…" : ok.length ? "重搜" : "搜 X 舆情"}
         </button>
         {ok.length > 1 && (
           <select value={d?.id} onChange={(e) => setSel(Number(e.target.value))} aria-label="历史记录">
             {ok.map((p) => <option key={p.id} value={p.id}>{day(p.at)} · {sentimentLabel[p.result.sentiment]} {p.result.sentimentScore > 0 ? "+" : ""}{p.result.sentimentScore}</option>)}
           </select>
         )}
-        {grok && !grok.available && <span className="small muted">{grok.detail.includes("未登录") ? <>Grok 还没登录：在终端运行 <code>grok login</code> 后刷新本页。</> : grok.detail}</span>}
+        {grok && !grok.available && <span className="small muted">{grok.detail.includes("未登录") ? <>Grok 未登录：终端跑 <code>grok login</code> 后刷新。</> : grok.detail}</span>}
       </div>
       {error && <p className="error">{error}</p>}
-      {last?.error && !has("xpulse") && <p className="error small">最近一次搜索失败（{when(last.at)}）：{last.error}</p>}
+      {last?.error && !has("xpulse") && <p className="error small">上次搜索失败（{when(last.at)}）：{last.error}</p>}
       {items && !ok.length && !has("xpulse") && (
         <p className="profile-loading">
-          X 没有对个人开放的免费接口，这里借助 Grok 自带的 X 搜索。系统会用帖子 ID 里的时间戳核对每条链接，对不上的标为「链接可疑」。结果会保存，也会作为「市场情绪」交给 AI 诊断参考（10 天内的有效）。
+          用 Grok 搜索近 30 天 X 讨论，自动校验帖子时间。10 天内的结果会带入 AI 诊断。
         </p>
       )}
       {d && r && (
@@ -442,7 +459,7 @@ export function AISettingsCard() {
   const grok = status.engines.find((e) => e.name === "grok");
   return (
     <div className="card">
-      <div className="card-head"><strong>AI 诊断</strong><span>调用本机已登录的 AI 命令行，用你的订阅额度，不需要 API key</span></div>
+      <div className="card-head"><strong>AI 诊断设置</strong><span>调用本机已登录 CLI，无需 API Key</span></div>
       <div className="form">
         <div className="engines">
           {status.engines.map((e) => (
@@ -465,24 +482,23 @@ export function AISettingsCard() {
           <span className="with-unit"><input type="number" min={1} value={s.intervalDays} onChange={(e) => setS({ ...s, intervalDays: Number(e.target.value) })} /><i>天</i></span></label>
         <label className="frm inline"><span>提醒触发后诊断</span>
           <select value={s.onAlert ? "on" : "off"} onChange={(e) => setS({ ...s, onAlert: e.target.value === "on" })}>
-            <option value="on">开（该公司的提醒一触发就诊断一次）</option><option value="off">关</option>
+            <option value="on">开（触发提醒即诊断）</option><option value="off">关</option>
           </select></label>
         <label className="frm inline"><span>自动汇总</span>
           <select value={s.autoRollup ? "on" : "off"} onChange={(e) => setS({ ...s, autoRollup: e.target.value === "on" })}>
-            <option value="off">关（在详情页手动汇总）</option><option value="on">开（每次新诊断后刷新汇总）</option>
+            <option value="off">关（手动汇总）</option><option value="on">开（新诊断后自动刷新）</option>
           </select></label>
         <label className="frm inline"><span>X 舆情（Grok）</span>
           <select value={s.xpulseEnabled ? "on" : "off"} onChange={(e) => setS({ ...s, xpulseEnabled: e.target.value === "on" })} disabled={!grok?.available && !s.xpulseEnabled}>
-            <option value="off">关</option><option value="on">开（定期诊断前先搜一次 X）</option>
+            <option value="off">关</option><option value="on">开（定期诊断前先搜 X）</option>
           </select></label>
         <label className="frm inline"><span>每天自动运行上限</span>
           <span className="with-unit"><input type="number" min={1} value={s.maxPerDay} onChange={(e) => setS({ ...s, maxPerDay: Number(e.target.value) })} /><i>次</i></span></label>
         <label className="frm inline"><span>单次超时</span>
           <span className="with-unit"><input type="number" min={1} value={s.timeoutMinutes} onChange={(e) => setS({ ...s, timeoutMinutes: Number(e.target.value) })} /><i>分钟</i></span></label>
         <p className="small muted">
-          Claude 额度有限：只在你于详情页手动选择时使用，定期、提醒触发、自动汇总和批量都不会用它。
-          诊断时 AI 只拿到页面上的数据，在空的临时目录里以只读 / 无工具模式运行，不会改动你的文件；只有 X 舆情允许 Grok 联网搜索。
-          自动运行会消耗订阅额度，上限按「当天所有诊断次数」计算。今天已运行 {status.today} 次{status.queue ? `，队列中 ${status.queue} 个` : ""}。
+          Claude 仅手动触发，不跑批量与定时任务；常规诊断在空目录只读运行，仅 Grok 搜 X 联网。
+          今日已跑 {status.today} 次{status.queue ? `，排队 ${status.queue} 项` : ""}。
         </p>
         <div className="row-links">
           <button className="btn primary" onClick={save}>保存</button>
@@ -561,22 +577,22 @@ export function AIBatchBar({ onProgress }: { onProgress: () => void }) {
   return (
     <div className="aibatch">
       <div className="aibatch-head">
-        <b>AI 批量诊断</b>
+        <b>批量诊断</b>
         {b ? (
           <span className="small muted">
             {running ? "进行中" : `完成于 ${new Date(b.finished!).toLocaleString()}`} · {doneCount}/{b.companies.length} 家 ·
-            {" "}{b.engines.map((e) => engineShort[e]).join(" / ")}{b.xpulse ? " + Grok 搜 X" : ""}{b.rollup ? " + 综合" : ""}
+            {" "}{b.engines.map((e) => engineShort[e]).join(" / ")}{b.xpulse ? " + Grok 舆情" : ""}{b.rollup ? " + 汇总" : ""}
           </span>
         ) : (
-          <span className="small muted">让多个模型对高分候选逐一诊断，结果出现在列表「线索」列和各公司详情页</span>
+          <span className="small muted">对高分候选批量跑多模型诊断</span>
         )}
-        {!running && <button className="btn" onClick={() => setOpen(!open)}>{open ? "收起" : b ? "再来一批" : "开始"}</button>}
+        {!running && <button className="btn" onClick={() => setOpen(!open)}>{open ? "收起" : b ? "新建批次" : "开始"}</button>}
       </div>
       {running && b && (
         <div className="aibatch-steps">
           {b.companies.map((c) => (
             <span key={c.cik} className={`bstep ${c.step}`} title={c.errors?.join("\n")}>
-              {c.ticker} · {stepLabel[c.step]}{c.errors?.length ? " ⚠" : ""}
+              {c.ticker} · {stepLabel[c.step]}{c.errors?.length ? " [异常]" : ""}
             </span>
           ))}
         </div>
@@ -598,7 +614,7 @@ export function AIBatchBar({ onProgress }: { onProgress: () => void }) {
           <label className="small check"><input type="checkbox" checked={xpulse} onChange={(e) => setXpulse(e.target.checked)} />先用 Grok 搜 X 舆情（每家约 5 分钟）</label>
           <button className="btn primary" disabled={!engines.length} onClick={start}>开始</button>
           {msg && <span className="small error">{msg}</span>}
-          <span className="small muted">多个模型时会自动加一步「综合」。Claude 额度有限，只在详情页手动使用，不参与批量。批量任务不计入每日自动上限。</span>
+          <span className="small muted">多模型自动汇总；Claude 仅手动，不跑批量；批量不计入每日上限。</span>
         </div>
       )}
     </div>
@@ -626,7 +642,7 @@ export function AIBatchCapsule({ status, onRefresh }: { status: AIStatus | null;
   const running = !!b && !b.finished;
   const done = b?.companies.filter((c) => c.step === "done").length ?? 0;
   const queue = status?.queue ?? 0;
-  const label = running ? `AI 诊断 ${done} / ${b!.companies.length} · 进行中` : queue ? `AI 队列 ${queue}` : "AI 诊断";
+  const label = running ? `批量诊断 ${done} / ${b!.companies.length}` : queue ? `诊断队列 ${queue}` : "批量诊断";
   const avail = (probe?.engines ?? []).filter((e) => e.available && e.name !== "grok" && !manualOnly.includes(e.name));
   const start = async () => {
     setMsg("");
@@ -646,10 +662,10 @@ export function AIBatchCapsule({ status, onRefresh }: { status: AIStatus | null;
       {open && (
         <>
           <div className="pop-mask" onClick={() => setOpen(false)} />
-          <div className="aicap-pop" role="dialog" aria-label="AI 批量诊断">
+          <div className="aicap-pop" role="dialog" aria-label="批量诊断">
             <div className="pop-head">
-              <b>AI 批量诊断</b>
-              {b && <span className="small muted">{running ? "进行中" : `完成于 ${new Date(b.finished!).toLocaleString()}`} · {b.engines.map((e) => engineShort[e]).join(" / ")}{b.xpulse ? " + Grok 搜 X" : ""}{b.rollup ? " + 综合" : ""}</span>}
+              <b>批量诊断</b>
+              {b && <span className="small muted">{running ? "进行中" : `完成于 ${new Date(b.finished!).toLocaleString()}`} · {b.engines.map((e) => engineShort[e]).join(" / ")}{b.xpulse ? " + Grok 舆情" : ""}{b.rollup ? " + 汇总" : ""}</span>}
             </div>
             {b && (
               <div className="pop-steps">
@@ -657,13 +673,13 @@ export function AIBatchCapsule({ status, onRefresh }: { status: AIStatus | null;
                   <div key={c.cik} className={`pstep ${c.step}`}>
                     <b>{c.ticker}</b>
                     <span>{stepLabel[c.step]}</span>
-                    {c.errors?.length ? <small className="bad-ink" title={c.errors.join("\n")}>⚠ {c.errors[0].slice(0, 60)}</small> : null}
+                    {c.errors?.length ? <small className="bad-ink" title={c.errors.join("\n")}>异常：{c.errors[0].slice(0, 60)}</small> : null}
                   </div>
                 ))}
               </div>
             )}
             {Object.entries(status?.active ?? {}).filter(([, j]) => j).length > 0 && (
-              <p className="small muted">正在运行：{Object.entries(status!.active).filter(([, j]) => j).map(([e, j]) => `${engineShort[e as EngineName]} · ${j!.ticker}`).join("，")}</p>
+              <p className="small muted">正在运行：{Object.entries(status!.active).filter(([, j]) => j).map(([, j]) => `${engineShort[j!.engine]} · ${j!.ticker}`).join("，")}</p>
             )}
             {!running && (
               <div className="pop-form">
@@ -682,7 +698,7 @@ export function AIBatchCapsule({ status, onRefresh }: { status: AIStatus | null;
                   <button className="btn primary" disabled={!engines.length} onClick={start}>开始</button>
                   {msg && <span className="small error">{msg}</span>}
                 </div>
-                <p className="small muted">多个模型时自动加一步「综合」。Claude 额度有限，只在详情页手动使用。</p>
+                <p className="small muted">多模型自动汇总；Claude 仅详情页手动使用。</p>
               </div>
             )}
           </div>
