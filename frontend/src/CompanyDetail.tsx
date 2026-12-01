@@ -438,6 +438,7 @@ function Header({ e, judgement }: { e: Evaluation; judgement: Judgement | null }
 function Charts({ e, news }: { e: Evaluation; news: NewsItem[] }) {
   const v = e.valuation!;
   const series = v.series;
+  const reported = series.filter((p) => p.reportedCapUsd).length;
   const last = series[series.length - 1]?.date ?? "";
   const fiveYearsAgo = `${Number(last.slice(0, 4)) - 5}${last.slice(4)}`;
   const from = Math.max(0, series.findIndex((p) => p.date >= fiveYearsAgo));
@@ -470,11 +471,14 @@ function Charts({ e, news }: { e: Evaluation; news: NewsItem[] }) {
       />
       <LineChart
         title="P/FCF 估值历史"
-        note="对数坐标 · 市值 ÷ 近3年平均 FCF"
+        note={`对数坐标 · 市值 ÷ 近3年平均 FCF · 月末市值 ${reported} 个月，股价倒推 ${v.historyMonths - reported} 个月`}
         width={460}
         height={190}
         log
-        data={series.map((p) => ({ date: p.date, value: p.multiple != null && p.multiple > 0 ? p.multiple : undefined }))}
+        data={series.map((p, i) => ({
+          date: p.date, value: p.multiple != null && p.multiple > 0 ? p.multiple : undefined,
+          source: i === series.length - 1 ? "当前估值" : p.reportedCapUsd ? "Yahoo 月末市值" : "按股价倒推",
+        }))}
         format={(n) => `${n >= 10 ? n.toFixed(0) : n.toFixed(1)}x`}
         refLines={[...(v.median != null ? [{ value: v.median, label: "中位" }] : []), ...(v.p10 != null ? [{ value: v.p10, label: "P10" }] : [])]}
       />

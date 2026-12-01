@@ -140,19 +140,27 @@ func refreshMarket(ctx context.Context, cfg config.Config, prev *screen.Evaluati
 	}
 
 	if !rateLimited {
-		if mc, merr := yc.LatestMarketCap(ctx, c.Ticker); merr == nil {
-			m.MarketCap = mc
+		if mc, merr := yc.MarketCapHistory(ctx, c.Ticker); merr == nil {
+			m.MarketCaps = mc
 		} else if errors.Is(merr, fetch.ErrRateLimited) {
 			rateLimited = true
 		} else {
 			m.Errors = append(m.Errors, "市值: "+merr.Error())
 		}
 	}
-	if m.MarketCap == nil && rateLimited {
-		if mc, cerr := yc.CachedMarketCap(c.Ticker); cerr == nil {
-			m.MarketCap = mc
-		} else if mc := marketCapFromPrev(prev, m.Chart); mc != nil {
-			m.MarketCap = mc
+	if rateLimited {
+		if cached, err := yc.CachedMarketCaps(c.Ticker); err == nil {
+			m.MarketCaps = cached
+		} else if v := prev.Valuation; v != nil {
+			m.MarketCaps.ByMonth = map[string]float64{}
+			for _, p := range v.Series {
+				if p.ReportedCapUSD > 0 && len(p.Date) >= 7 {
+					m.MarketCaps.ByMonth[p.Date[:7]] = p.ReportedCapUSD
+				}
+			}
+		}
+		if m.MarketCaps.Latest == nil {
+			m.MarketCaps.Latest = marketCapFromPrev(prev, m.Chart)
 		}
 	}
 

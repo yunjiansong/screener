@@ -32,9 +32,9 @@ func TestSteadyCompanyAfterSelloff(t *testing.T) {
 		bars = append(bars, yahoo.Bar{Date: d.Format(time.DateOnly), Close: price})
 	}
 	m := &Market{
-		Chart:     &yahoo.Chart{Currency: "USD", Price: 50, Bars: bars},
-		MarketCap: &yahoo.MarketCap{AsOf: "2026-09-30", Value: 2500}, // 50 shares × $50
-		Profile:   &yahoo.Profile{Sector: "Technology", QuoteType: "EQUITY"},
+		Chart:      &yahoo.Chart{Currency: "USD", Price: 50, Bars: bars},
+		MarketCaps: yahoo.MarketCaps{Latest: &yahoo.MarketCap{AsOf: "2026-09-30", Value: 2500}}, // 50 shares × $50
+		Profile:    &yahoo.Profile{Sector: "Technology", QuoteType: "EQUITY"},
 	}
 	cfg := config.Default()
 	cfg.Dislocation.MinMarketCapUSD = 0
@@ -83,7 +83,7 @@ func TestLatestFCFCollapseFailsLayer2(t *testing.T) {
 	for d := time.Date(2016, 12, 1, 0, 0, 0, 0, time.UTC); !d.After(now); d = d.AddDate(0, 1, 0) {
 		bars = append(bars, yahoo.Bar{Date: d.Format(time.DateOnly), Close: 100})
 	}
-	m := &Market{Chart: &yahoo.Chart{Price: 40, Bars: bars}, MarketCap: &yahoo.MarketCap{AsOf: "2026-09-30", Value: 4000},
+	m := &Market{Chart: &yahoo.Chart{Price: 40, Bars: bars}, MarketCaps: yahoo.MarketCaps{Latest: &yahoo.MarketCap{AsOf: "2026-09-30", Value: 4000}},
 		Profile: &yahoo.Profile{Sector: "Industrials", QuoteType: "EQUITY"}}
 	e := Evaluate(c, m, config.Default(), now)
 	for _, ch := range e.Checks {
@@ -120,7 +120,7 @@ func TestTTMOverridesStaleAnnual(t *testing.T) {
 		bars = append(bars, yahoo.Bar{Date: d.Format(time.DateOnly), Close: price})
 	}
 	m := &Market{Chart: &yahoo.Chart{Currency: "USD", Price: 50, Bars: bars},
-		MarketCap: &yahoo.MarketCap{AsOf: "2026-09-30", Value: 2500}, Profile: &yahoo.Profile{Sector: "Technology", QuoteType: "EQUITY"}}
+		MarketCaps: yahoo.MarketCaps{Latest: &yahoo.MarketCap{AsOf: "2026-09-30", Value: 2500}}, Profile: &yahoo.Profile{Sector: "Technology", QuoteType: "EQUITY"}}
 	cfg := config.Default()
 	cfg.Dislocation.MinMarketCapUSD = 0
 	e := Evaluate(c, m, cfg, now)
@@ -212,11 +212,11 @@ func TestTodayUsesLatestFX(t *testing.T) {
 		fx = append(fx, yahoo.Bar{Date: d.Format(time.DateOnly), Close: 7.0})
 	}
 	m := &Market{
-		Chart:     &yahoo.Chart{Currency: "USD", Price: 50, Bars: bars},
-		MarketCap: &yahoo.MarketCap{AsOf: "2026-09-30", Value: 2500},
-		Profile:   &yahoo.Profile{Sector: "Technology", QuoteType: "EQUITY"},
-		FX:        fx,
-		FXSpot:    6.5,
+		Chart:      &yahoo.Chart{Currency: "USD", Price: 50, Bars: bars},
+		MarketCaps: yahoo.MarketCaps{Latest: &yahoo.MarketCap{AsOf: "2026-09-30", Value: 2500}},
+		Profile:    &yahoo.Profile{Sector: "Technology", QuoteType: "EQUITY"},
+		FX:         fx,
+		FXSpot:     6.5,
 	}
 	cfg := config.Default()
 	cfg.Dislocation.MinMarketCapUSD = 0

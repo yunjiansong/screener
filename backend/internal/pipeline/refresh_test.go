@@ -209,7 +209,8 @@ func TestRefreshPriceNasdaqFallbackOnYahoo429(t *testing.T) {
 	cacheDir := filepath.Join(dir, "cache")
 	now := time.Now()
 	writeCachedChart(t, cacheDir, "BRK-B", 20.0, 60, now)
-	writeCachedMarketCap(t, cacheDir, "BRK-B", now.AddDate(0, -3, 0).Format(time.DateOnly), 2e9)
+	capDate := time.Date(now.Year(), now.Month()-2, 0, 0, 0, 0, 0, time.UTC)
+	writeCachedMarketCap(t, cacheDir, "BRK-B", capDate.Format(time.DateOnly), 2e9)
 	writeCachedProfile(t, cacheDir, "BRK-B", "Technology", "Software")
 
 	yahooSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -260,6 +261,29 @@ func TestRefreshPriceNasdaqFallbackOnYahoo429(t *testing.T) {
 	// Market cap should scale proportionally: 2e9 * (15 / 20) = 1.5e9.
 	if math.Abs(e.Valuation.MarketCapUSD-1.5e9) > 1e6 {
 		t.Errorf("MarketCapUSD = %v, want 1.5e9", e.Valuation.MarketCapUSD)
+	}
+	// An old quarterly-only cache and then the saved evaluation must both preserve the
+	// reported observation on a 429, without classifying the synthetic spot anchor as history.
+	if err := os.Remove(filepath.Join(cacheDir, "yahoo", "mcap", "BRK-B.json")); err != nil {
+		t.Fatal(err)
+	}
+	replayed, _, err := RefreshPrice(context.Background(), cfg, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, result := range []*screen.Evaluation{e, replayed} {
+		reported := 0
+		for _, point := range result.Valuation.Series {
+			if point.ReportedCapUSD > 0 {
+				reported++
+				if !strings.HasPrefix(point.Date, capDate.Format("2006-01")) || point.ReportedCapUSD != 2e9 {
+					t.Fatalf("unexpected reported cap: %+v", point)
+				}
+			}
+		}
+		if reported != 1 {
+			t.Fatalf("reported months = %d, want 1", reported)
+		}
 	}
 	// Drawdown from 5y high (50) at 15 = -0.70.
 	if math.Abs(e.Valuation.Drawdown-(-0.70)) > 1e-6 {

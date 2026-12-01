@@ -178,7 +178,7 @@ func market(ctx context.Context, yc *yahoo.Client, c *model.Company, fx map[stri
 	if m.Chart, err = yc.MonthlyChartFresh(ctx, c.Ticker, maxAge); err != nil {
 		m.Errors = append(m.Errors, "行情: "+err.Error())
 	}
-	if m.MarketCap, err = yc.LatestMarketCap(ctx, c.Ticker); err != nil {
+	if m.MarketCaps, err = yc.MarketCapHistory(ctx, c.Ticker); err != nil {
 		m.Errors = append(m.Errors, "市值: "+err.Error())
 	}
 	if m.Profile, err = yc.Profile(ctx, c.Ticker); err != nil {

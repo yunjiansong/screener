@@ -140,6 +140,7 @@ export interface Point {
   date: string;
   price: number;
   multiple?: number;
+  reportedCapUsd?: number;
 }
 
 export interface Valuation {

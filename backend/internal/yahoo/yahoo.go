@@ -35,6 +35,20 @@ type MarketCap struct {
 	Value float64
 }
 
+// MarketCaps keeps the spot valuation anchor separate from month-end observations.
+type MarketCaps struct {
+	Latest  *MarketCap
+	ByMonth map[string]float64 // USD, YYYY-MM; only calendar month-end observations
+}
+
+type reportedPoint struct {
+	AsOfDate      string `json:"asOfDate"`
+	CurrencyCode  string `json:"currencyCode"`
+	ReportedValue struct {
+		Raw float64 `json:"raw"`
+	} `json:"reportedValue"`
+}
+
 type Client struct{ c *fetch.Client }
 
 func New(c *fetch.Client) *Client { return &Client{c} }
@@ -138,57 +152,91 @@ func parseChart(body []byte, symbol, interval string) (*Chart, error) {
 	return out, nil
 }
 
-// LatestMarketCap returns Yahoo's most recent quarter-end market cap in USD. Using it (rather
-// than price × SEC share count) keeps ADRs correct without knowing the ADS ratio.
-func (y *Client) LatestMarketCap(ctx context.Context, symbol string) (*MarketCap, error) {
-	now := time.Now()
-	u := fmt.Sprintf("%s/ws/fundamentals-timeseries/v1/finance/timeseries/%s?type=quarterlyMarketCap&period1=%d&period2=%d",
-		Query1Base, url.PathEscape(symbol), now.AddDate(-2, 0, 0).Unix(), now.Unix())
+// MarketCapHistory requests the price chart's horizon in one call. Yahoo can return
+// much less history. Existing quarterly-only cache entries remain usable until expiry.
+func (y *Client) MarketCapHistory(ctx context.Context, symbol string) (MarketCaps, error) {
+	now := time.Now().UTC()
+	u := fmt.Sprintf("%s/ws/fundamentals-timeseries/v1/finance/timeseries/%s?type=monthlyMarketCap,quarterlyMarketCap,annualMarketCap&period1=%d&period2=%d",
+		Query1Base, url.PathEscape(symbol), now.AddDate(-10, 0, 0).Unix(), now.Unix())
 	body, err := y.c.Get(ctx, u, "yahoo/mcap/"+symbol+".json", 7*24*time.Hour)
 	if err != nil {
-		return nil, err
+		return MarketCaps{}, err
 	}
-	return parseMarketCap(body, symbol)
+	return parseMarketCaps(body, now)
 }
 
-// CachedMarketCap reads the previously cached market cap regardless of age.
-func (y *Client) CachedMarketCap(symbol string) (*MarketCap, error) {
+func (y *Client) CachedMarketCaps(symbol string) (MarketCaps, error) {
 	body, err := y.c.GetCached("yahoo/mcap/" + symbol + ".json")
 	if err != nil {
-		return nil, err
+		return MarketCaps{}, err
 	}
-	return parseMarketCap(body, symbol)
+	return parseMarketCaps(body, time.Now().UTC())
 }
 
-func parseMarketCap(body []byte, symbol string) (*MarketCap, error) {
+func parseMarketCaps(body []byte, now time.Time) (MarketCaps, error) {
 	var r struct {
 		Timeseries struct {
-			Result []struct {
-				Values []struct {
-					AsOfDate      string `json:"asOfDate"`
-					CurrencyCode  string `json:"currencyCode"`
-					ReportedValue struct {
-						Raw float64 `json:"raw"`
-					} `json:"reportedValue"`
-				} `json:"quarterlyMarketCap"`
-			} `json:"result"`
+			Result []map[string]json.RawMessage `json:"result"`
 		} `json:"timeseries"`
 	}
 	if err := json.Unmarshal(body, &r); err != nil {
-		return nil, fmt.Errorf("market cap %s: %w", symbol, err)
+		return MarketCaps{}, err
 	}
-	var best *MarketCap
-	for _, res := range r.Timeseries.Result {
-		for _, v := range res.Values {
-			if v.CurrencyCode == "USD" && v.ReportedValue.Raw > 0 && (best == nil || v.AsOfDate > best.AsOf) {
-				best = &MarketCap{v.AsOfDate, v.ReportedValue.Raw}
+	byDate := map[string]float64{}
+	quarters := map[string]bool{}
+	for _, row := range r.Timeseries.Result {
+		for _, key := range []string{"monthlyMarketCap", "quarterlyMarketCap", "annualMarketCap"} {
+			var values []reportedPoint
+			if raw := row[key]; raw == nil || json.Unmarshal(raw, &values) != nil {
+				continue
+			}
+			for _, v := range values {
+				end, err := time.Parse(time.DateOnly, v.AsOfDate)
+				if err != nil || end.After(now) ||
+					v.CurrencyCode != "USD" || v.ReportedValue.Raw <= 0 {
+					continue
+				}
+				value := v.ReportedValue.Raw
+				if prev, ok := byDate[v.AsOfDate]; ok && prev != value {
+					value = 0 // conflicting reports: omit this month regardless of response order
+				}
+				byDate[v.AsOfDate] = value
+				if key == "quarterlyMarketCap" {
+					quarters[v.AsOfDate] = true
+				}
 			}
 		}
 	}
-	if best == nil {
-		return nil, fmt.Errorf("market cap %s: none in USD", symbol)
+	caps := MarketCaps{ByMonth: map[string]float64{}}
+	spotFrom := now.AddDate(-2, 0, 0).Format(time.DateOnly) // previous spot request window
+	var latest, latestQuarter string
+	for end, value := range byDate {
+		if value == 0 {
+			continue
+		}
+		date, _ := time.Parse(time.DateOnly, end)
+		monthEnd := date.AddDate(0, 0, 1).Day() == 1
+		if monthEnd {
+			caps.ByMonth[end[:7]] = value
+		}
+		if end >= spotFrom && (quarters[end] || monthEnd) {
+			latest = max(latest, end)
+			if quarters[end] {
+				latestQuarter = max(latestQuarter, end)
+			}
+		}
 	}
-	return best, nil
+	if len(caps.ByMonth) == 0 && latest == "" {
+		return caps, fmt.Errorf("no usable USD month-end values")
+	}
+	// Preserve the old quarter-based spot valuation whenever that observation exists.
+	if latestQuarter != "" {
+		latest = latestQuarter
+	}
+	if latest != "" {
+		caps.Latest = &MarketCap{latest, byDate[latest]}
+	}
+	return caps, nil
 }
 
 func (y *Client) Profile(ctx context.Context, symbol string) (*Profile, error) {
@@ -266,13 +314,7 @@ func (y *Client) Quarterly(ctx context.Context, symbol string, types []string, m
 			if !ok {
 				continue
 			}
-			var vals []*struct {
-				AsOfDate      string `json:"asOfDate"`
-				CurrencyCode  string `json:"currencyCode"`
-				ReportedValue struct {
-					Raw float64 `json:"raw"`
-				} `json:"reportedValue"`
-			}
+			var vals []*reportedPoint
 			if json.Unmarshal(raw, &vals) != nil {
 				continue
 			}

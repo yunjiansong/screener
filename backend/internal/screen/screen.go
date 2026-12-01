@@ -76,9 +76,10 @@ type Quality struct {
 }
 
 type Point struct {
-	Date     string   `json:"date"`
-	Price    float64  `json:"price"`
-	Multiple *float64 `json:"multiple,omitempty"`
+	Date           string   `json:"date"`
+	Price          float64  `json:"price"`
+	Multiple       *float64 `json:"multiple,omitempty"`
+	ReportedCapUSD float64  `json:"reportedCapUsd,omitempty"` // observed month-end value; absent for price estimates
 }
 
 type Valuation struct {
@@ -108,12 +109,12 @@ type Valuation struct {
 
 // Market is the per-company market data; nil fields mean the source returned nothing.
 type Market struct {
-	Chart     *yahoo.Chart
-	MarketCap *yahoo.MarketCap
-	Profile   *yahoo.Profile
-	FX        []yahoo.Bar // monthly reporting-currency units per USD; nil for USD reporters
-	FXSpot    float64     // the latest rate (Yahoo's current quote); 0 when unknown
-	Errors    []string
+	Chart      *yahoo.Chart
+	MarketCaps yahoo.MarketCaps
+	Profile    *yahoo.Profile
+	FX         []yahoo.Bar // monthly reporting-currency units per USD; nil for USD reporters
+	FXSpot     float64     // the latest rate (Yahoo's current quote); 0 when unknown
+	Errors     []string
 }
 
 type Evaluation struct {
@@ -418,8 +419,8 @@ func valuation(c *model.Company, m *Market, r config.Convexity, now time.Time) (
 	var notes []string
 	v := &Valuation{Price: ch.Price}
 
-	if m.MarketCap != nil {
-		v.MarketCapUSD = m.MarketCap.Value * ch.Price / priceAt(ch.Bars, m.MarketCap.AsOf)
+	if cap := m.MarketCaps.Latest; cap != nil {
+		v.MarketCapUSD = cap.Value * ch.Price / priceAt(ch.Bars, cap.AsOf)
 	} else if last := c.Years[len(c.Years)-1]; c.Currency == "USD" && last.Shares != nil {
 		v.MarketCapUSD, v.MarketCapEstimated = ch.Price**last.Shares, true
 		notes = append(notes, "市值为 价格×SEC稀释股数 估算")
@@ -461,14 +462,24 @@ func valuation(c *model.Company, m *Market, r config.Convexity, now time.Time) (
 	v.High5y = ch.Price
 	highDate := today
 	var history []float64
+	reportedMonths := 0
 	for i, b := range ch.Bars {
 		if b.Date >= cutoff5y && b.Close > v.High5y {
 			v.High5y, highDate = b.Close, b.Date
 		}
 		p := Point{Date: b.Date, Price: b.Close}
 		if norm, ok := normAt(monthEnd(b.Date)); ok && norm > 0 {
-			p.Multiple = model.F(v.MarketCapUSD * b.Close / ch.Price / norm)
-			if i < len(ch.Bars)-1 { // the last bar is the current, incomplete month
+			cap := v.MarketCapUSD * b.Close / ch.Price
+			completed := i < len(ch.Bars)-1 // the final point follows today's valuation
+			if completed && len(b.Date) >= 7 {
+				if reported := m.MarketCaps.ByMonth[b.Date[:7]]; reported > 0 {
+					cap = reported
+					p.ReportedCapUSD = reported
+					reportedMonths++
+				}
+			}
+			p.Multiple = model.F(cap / norm)
+			if completed {
 				history = append(history, *p.Multiple)
 			}
 		}
@@ -476,6 +487,10 @@ func valuation(c *model.Company, m *Market, r config.Convexity, now time.Time) (
 	}
 	v.Drawdown = ch.Price/v.High5y - 1
 	v.HistoryMonths = len(history)
+	if v.HistoryMonths > reportedMonths {
+		notes = append(notes, fmt.Sprintf("历史 P/FCF：%d 个月采用 Yahoo 月末市值，%d 个月按当前市值与拆股复权股价倒推。倒推月份可能受回购、增发或 ADR 换股比例变化影响。",
+			reportedMonths, v.HistoryMonths-reportedMonths))
+	}
 
 	normLocal, ok := normFrom(fcfLocal, today)
 	if len(c.TTM) > 0 {

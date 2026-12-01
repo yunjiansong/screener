@@ -22,7 +22,7 @@ export interface Overlay {
 interface Props {
   title: string;
   note?: string;
-  data: { date: string; value: number | undefined }[];
+  data: { date: string; value: number | undefined; source?: string }[];
   format: (v: number) => string;
   refLines?: RefLine[];
   log?: boolean; // logarithmic y axis (values must be > 0)
@@ -204,6 +204,7 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
             <span className="muted">{dayTooltip ? h.date : h.date.slice(0, 7)}</span>
             {overlay && <span className="muted">{seriesLabel}</span>}
             <strong>{format(h.value)}</strong>
+            {data[hover!].source && <span className="muted">{data[hover!].source}</span>}
             {overlay && (
               <>
                 <span className="muted">{overlay.label}</span>
