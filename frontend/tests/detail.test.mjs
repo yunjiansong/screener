@@ -64,3 +64,27 @@ test('TTM margin conflict is factual, missing revenue is not treated as zero', (
   assert.doesNotMatch(render({ ...e, ttm: [] }), /信号冲突/);
   assert.doesNotMatch(render({ ...e, stage: 0 }), /信号冲突/);
 });
+
+test('shareholder detail distinguishes disclosed zero, unknown proceeds and an obsolete snapshot', () => {
+  const metric = (name, value) => ({ name, value, format: 'pct', asOf: '财年截至 2025-12-31', tone: '', note: '', series: null });
+  const render = (metrics) => renderToStaticMarkup(createElement(ProMetrics, { a: { groups: [{ title: '股东回报与稀释', metrics }] } }));
+  const html = render([metric('毛现金分配收益率', 0.12), metric('期末在外股数同比', 0), metric('净股东收益率（现金口径）', null)]);
+  assert.match(html, /12\.0%/);
+  assert.match(html, />0\.0%<\/span>/);
+  assert.match(html, />未知<\/span>/);
+  assert.match(html, /2025-12-31/);
+  const old = render([metric('回购 \/ 股权激励', 0.5)]);
+  assert.match(old, /刷新财报/);
+  assert.doesNotMatch(old, /50\.0%/);
+});
+
+test('dilution evidence prefers period-end shares and labels the weighted proxy', async () => {
+  const { hypotheses } = await server.ssrLoadModule('/src/Causes.tsx');
+  const e = { years: [], quality: {}, hints: [], notes: [] };
+  const evidence = (actual) => hypotheses({ ...e, analysis: { groups: [{ metrics: [
+    { name: '期末在外股数同比', value: actual }, { name: '加权平均股数同比（近似）', value: 0.10 },
+  ] }] } }, null, null).find((h) => h.key === 'dilution').evidence.join(' ');
+  assert.match(evidence(0), /期末在外股数同比 \+0\.0%/);
+  assert.doesNotMatch(evidence(0), /10\.0%/);
+  assert.match(evidence(null), /加权平均股数同比（近似） \+10\.0%/);
+});

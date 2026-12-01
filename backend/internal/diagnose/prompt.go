@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -342,7 +343,14 @@ func yearRow(y model.Year) map[string]any {
 	add("现金及短投", y.Cash)
 	add("有息负债", y.Debt)
 	add("股东权益", y.Equity)
-	add("稀释股数", y.Shares)
+	if y.Source != "yahoo" {
+		add("加权平均股数（优先稀释口径）", y.Shares)
+	}
+	add("发行股票收现", y.ShareIssuance)
+	if common := y.CommonStockCash; common != nil {
+		m["普通股发行收现"], m["普通股回购支出"] = common.Proceeds, common.Repurchases
+		add("普通股分红", common.Dividends)
+	}
 	add("股权激励SBC", y.SBC)
 	add("回购", y.Buyback)
 	add("分红", y.Dividends)
@@ -577,6 +585,9 @@ func addMetrics(d *promptData, e *screen.Evaluation, o dataOpts) {
 	if a := e.Analysis; a != nil {
 		d.Metrics = map[string]any{}
 		for _, g := range a.Groups {
+			if g.Title == "股东回报与稀释" && slices.ContainsFunc(g.Metrics, func(m screen.Metric) bool { return m.Name == "回购 / 股权激励" }) {
+				continue // old cached analysis; raw financials are still supplied
+			}
 			var rows []string
 			for _, m := range g.Metrics {
 				if m.Value == nil {

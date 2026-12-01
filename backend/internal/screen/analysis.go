@@ -207,10 +207,10 @@ func analyze(c *model.Company, v *Valuation, fxLatest float64) *Analysis {
 				return div(sub(y.NetIncome, y.OCF), avg(y.Assets, pa))
 			},
 			func(v *float64) string { return tone(v, 0.0, 0.1, true) }),
-		metric("股权激励 / 收入", "pct", "股权激励属于股东实际承担的薪酬成本；高于 10% 时表观自由现金流会被明显高估",
+		metric("股权激励 / 收入", "pct", "当期确认的股权激励费用占收入的比例，用于比较薪酬负担。",
 			func(y, _ *model.Year) *float64 { return div(y.SBC, y.Revenue) },
 			func(v *float64) string { return tone(v, 0.03, 0.10, true) }),
-		metric("扣除 SBC 后 FCF 利润率", "pct", "将股权激励视作现金成本扣除后，股东实际可获的真实自由现金流利润率",
+		metric("扣除 SBC 后 FCF 利润率", "pct", "从自由现金流中扣除当期股权激励费用后占收入的比例。实际交付股份的价值另查权益变动表。",
 			func(y, _ *model.Year) *float64 {
 				if y.SBC == nil {
 					return nil
@@ -261,31 +261,52 @@ func analyze(c *model.Company, v *Valuation, fxLatest float64) *Analysis {
 			func(y, _ *model.Year) *float64 { return div(add(y.Goodwill, y.Intangibles), positive(y.Assets)) },
 			func(v *float64) string { return tone(v, 0.2, 0.4, true) }),
 	}})
-	shareholder := MetricGroup{Title: "股东回报与稀释", Metrics: []Metric{
-		metric("股本变化（同比）", "pct", "总稀释股本的年度增减；负值代表净回购缩股（增厚每股权益），持续正增长则意味着股东权益被稀释",
-			func(y, p *model.Year) *float64 {
-				if p == nil {
-					return nil
-				}
-				return sub(div(y.Shares, positive(p.Shares)), model.F(1))
-			},
-			func(v *float64) string { return tone(v, -0.01, 0.02, true) }),
-		metric("回购 / 股权激励", "x", "衡量股份回购能否抵消员工股权激励的摊薄；低于 1x 说明回购规模尚不足以对冲新增发股",
-			func(y, _ *model.Year) *float64 { return div(y.Buyback, positive(y.SBC)) },
-			func(v *float64) string { return tone(v, 1.5, 1, false) }),
-		metric("回购 + 分红 / FCF", "pct", "自由现金流用于直接回馈股东的比例；持续高于 100% 往往依赖消耗存量现金或举债维持",
-			func(y, _ *model.Year) *float64 { return div(add(y.Buyback, y.Dividends), positive(y.FCF)) }, nil),
-	}}
-	if v != nil && v.MarketCapUSD > 0 {
-		mcapLocal := v.MarketCapUSD * fxLatest
-		shareholder.Metrics = append(shareholder.Metrics, Metric{Name: "股东收益率（回购 + 分红）÷ 市值", Format: "pct",
-			Note:  "按当前市值买入，每年通过现金分红与股份回购直接获得的综合回报率",
-			AsOf:  latestLabel(c),
-			Value: div(add(latest.Buyback, latest.Dividends), model.F(mcapLocal)),
-		})
-		last := &shareholder.Metrics[len(shareholder.Metrics)-1]
-		last.Tone = tone(last.Value, 0.04, 0.01, false)
+	shareholder := MetricGroup{Title: "股东回报与稀释"}
+	// Show the current period even when it is unknown. Prior observations remain in the chart.
+	addHistory := func(name, format, note string, value func(*model.Year) *float64) {
+		m := metric(name, format, note, func(y, _ *model.Year) *float64 { return value(y) }, nil)
+		m.Value, m.AsOf = value(&latest), latestLabel(c)
+		shareholder.Metrics = append(shareholder.Metrics, m)
 	}
+	shareNote := "负值表示期末在外股数同比净减少。员工授股、换股并购等都会改变股数，来源需查股东权益变动表。"
+	if p := latest.ShareComparison; p != nil && p.Basis == "outstanding" && p.Current >= p.Prior && positive(latest.Buyback) != nil {
+		shareNote = "本期有现金回购，期末在外股数仍未减少。" + shareNote
+	}
+	addHistory("期末在外股数同比", "pct", shareNote,
+		func(y *model.Year) *float64 { return shareChange(y, false) })
+	addHistory("加权平均股数同比（近似）", "pct", "缺少可比期末股数时，比较同一财报中两个财年或两个单季的加权平均股数。优先用基本股数，其次用稀释股数。",
+		func(y *model.Year) *float64 { return shareChange(y, true) })
+	addHistory("现金回购 / 股权激励费用", "x", "比较回购支出与当期确认的薪酬费用。判断稀释程度需要实际交付的股份数量。",
+		func(y *model.Year) *float64 { return div(cashAmount(y.Buyback), positive(y.SBC)) })
+	addHistory("回购 + 分红 / FCF", "pct", "同期现金回购与分红支出合计占自由现金流的比例。",
+		func(y *model.Year) *float64 { return div(grossDistribution(y), positive(y.FCF)) })
+
+	var capLocal *float64
+	if v != nil && !v.MarketCapEstimated && v.MarketCapUSD > 0 && fxLatest > 0 {
+		capLocal = model.F(v.MarketCapUSD * fxLatest)
+	}
+	addYield := func(name, note string, cash *float64) {
+		if capLocal == nil {
+			note += "当前缺少可核对的公司市值或汇率。"
+		}
+		shareholder.Metrics = append(shareholder.Metrics, Metric{Name: name, Format: "pct",
+			Note: note, AsOf: latestLabel(c), Value: div(cash, capLocal)})
+	}
+	buyback, dividends, issued := cashAmount(latest.Buyback), cashAmount(latest.Dividends), cashAmount(latest.ShareIssuance)
+	gross := grossDistribution(&latest)
+	addYield("分红收益率", "同期现金分红 ÷ 当前公司市值。", dividends)
+	addYield("毛回购收益率", "同期现金回购支出 ÷ 当前公司市值。持股比例的变化见期末股数同比。", buyback)
+	addYield("毛现金分配收益率", "同期现金回购与分红合计 ÷ 当前公司市值。回购现金付给卖出股份的股东。", gross)
+	scope := ""
+	if common := latest.CommonStockCash; issued == nil && common != nil {
+		buyback, issued = cashAmount(&common.Repurchases), cashAmount(&common.Proceeds)
+		gross = cashTotal(buyback, cashAmount(common.Dividends))
+		scope = "本期按普通股专项披露计算。"
+	} else if issued == nil {
+		scope = "本期缺少可核对的发行收现金额。"
+	}
+	addYield("净回购收益率（现金口径）", "（回购支出 − 发行股票收现）÷ 当前公司市值。负值表示发行收现超过回购支出。"+scope, sub(buyback, issued))
+	addYield("净股东收益率（现金口径）", "（回购支出 + 分红 − 发行股票收现）÷ 当前公司市值。非现金授股与换股并购的影响体现在股数中。"+scope, sub(gross, issued))
 	a.Groups = append(a.Groups, shareholder)
 	a.Groups = append(a.Groups, MetricGroup{Title: "营运效率", Metrics: []Metric{
 		metric("应收账款周转天数", "days", "下游客户平均回款天数；周转显著放慢时，需留意是否通过放宽信用账期维持收入增长",
@@ -319,6 +340,36 @@ func analyze(c *model.Company, v *Valuation, fxLatest float64) *Analysis {
 	return a
 }
 
+// Zero is a disclosed amount. Missing or sign-inconsistent cash flows stay unknown.
+func cashAmount(p *float64) *float64 {
+	if p == nil || *p < 0 {
+		return nil
+	}
+	return p
+}
+
+func grossDistribution(y *model.Year) *float64 {
+	return cashTotal(cashAmount(y.Buyback), cashAmount(y.Dividends))
+}
+
+func cashTotal(b, d *float64) *float64 {
+	if b == nil || d == nil {
+		return nil
+	}
+	return model.F(*b + *d)
+}
+
+func shareChange(y *model.Year, weighted bool) *float64 {
+	p := y.ShareComparison
+	if p == nil || p.Current <= 0 || p.Prior <= 0 {
+		return nil
+	}
+	if (weighted && (p.Basis == "basicAverage" || p.Basis == "dilutedAverage")) || (!weighted && p.Basis == "outstanding") {
+		return model.F(p.Current/p.Prior - 1)
+	}
+	return nil
+}
+
 // piotroski: nine binary tests of profitability, leverage/liquidity and efficiency,
 // comparing the latest 12 months with the 12 months a year earlier.
 func piotroski(c *model.Company) *FScore {
@@ -350,7 +401,7 @@ func piotroski(c *model.Company) *FScore {
 		{"经营现金流 > 净利润", *cur.OCF > *cur.NetIncome},
 		{"杠杆下降", lev(cur) <= lev(prev)},
 		{"流动比率提高", gt(cr(cur), cr(prev))},
-		{"没有增发股本", cur.Shares != nil && prev.Shares != nil && *cur.Shares <= *prev.Shares*1.005},
+		{"加权平均股数增幅 ≤ 0.5%", cur.Shares != nil && prev.Shares != nil && *cur.Shares <= *prev.Shares*1.005},
 		{"毛利率提高", gt(gm(cur), gm(prev))},
 		{"资产周转率提高", gt(turn(cur), turn(prev))},
 	}

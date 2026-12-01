@@ -157,7 +157,13 @@ func buildTTM(facts map[string]json.RawMessage, conceptsFor func(spec) []string,
 		}
 		merged := map[span]float64{}
 		for _, name := range conceptsFor(s) {
-			for k, v := range durations(decodeConcept(facts[name]), unit) {
+			cc := s.concept(facts[name])
+			spans := durations(cc, unit)
+			if s.strictFlow && len(conceptsFor(s)) > 1 {
+				// Preserve each scope for FY + YTD - prior YTD (e.g. total vs common dividends).
+				annual[name], flows[name] = annualValues(cc, unit, false), spans
+			}
+			for k, v := range spans {
 				old, ok := merged[k]
 				switch {
 				case !ok:
@@ -191,6 +197,14 @@ func buildTTM(facts map[string]json.RawMessage, conceptsFor func(spec) []string,
 		return full + cur - prev, true
 	}
 	opt := func(field, end string) *float64 {
+		if s := specs[field]; s.strictFlow && len(conceptsFor(s)) > 1 {
+			for _, name := range conceptsFor(s) {
+				if v, ok := ttmFlow(name, end); ok {
+					return model.F(v)
+				}
+			}
+			return nil
+		}
 		if v, ok := ttmFlow(field, end); ok {
 			return model.F(v)
 		}

@@ -161,7 +161,8 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
 
   // 5. dilution
   {
-    const yoy = metricOf(e, "股本变化（同比）")?.value;
+    const outstanding = metricOf(e, "期末在外股数同比")?.value;
+    const yoy = outstanding ?? metricOf(e, "加权平均股数同比（近似）")?.value;
     const five = q.shareChange;
     let s = 0, m = 0;
     if (yoy != null) { if (yoy > 0.03) s++; else if (yoy > 0.01) m++; }
@@ -169,7 +170,7 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
     add({
       key: "dilution", label: "股本稀释", kind: "trap", method: "股本变化",
       level: yoy == null && five == null ? "unknown" : grade(s, m),
-      evidence: [yoy != null && `股本同比 ${sgn(yoy, 1)}`, five != null && `5 年累计 ${sgn(five, 1)}`],
+      evidence: [yoy != null && `${outstanding != null ? "期末在外股数同比" : "加权平均股数同比（近似）"} ${sgn(yoy, 1)}`, five != null && `5 年加权平均股数累计变化（近似） ${sgn(five, 1)}`],
     });
   }
 

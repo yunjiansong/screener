@@ -102,6 +102,7 @@ type spec struct {
 	shares     bool
 	max        bool // take the largest candidate instead of the first by priority
 	sumGAAP    bool // US-GAAP: add the candidates up (they are components, not alternatives)
+	strictFlow bool // shareholder flows need an explicit amount and a consistent TTM concept
 }
 
 var specs = map[string]spec{
@@ -145,7 +146,7 @@ var specs = map[string]spec{
 	"lt_debt_lease":   {gaap: []string{"LongTermDebtAndCapitalLeaseObligations"}, instant: true}, // noncurrent
 	"lt_debt_lease_c": {gaap: []string{"LongTermDebtAndCapitalLeaseObligationsCurrent"}, instant: true},
 	// ---- extra items for the professional metrics (not used by the screen rules) ----
-	"sbc": {gaap: []string{"ShareBasedCompensation", "AllocatedShareBasedCompensationExpense"},
+	"sbc": {strictFlow: true, gaap: []string{"ShareBasedCompensation", "AllocatedShareBasedCompensationExpense"},
 		ifrs: []string{"AdjustmentsForSharebasedPayments", "ExpenseFromSharebasedPaymentTransactionsWithEmployees"}},
 	"da": {gaap: []string{"DepreciationDepletionAndAmortization", "DepreciationAmortizationAndAccretionNet", "DepreciationAndAmortization", "Depreciation"},
 		ifrs: []string{"AdjustmentsForDepreciationAndAmortisationExpense", "DepreciationAndAmortisationExpense"}},
@@ -153,9 +154,15 @@ var specs = map[string]spec{
 		ifrs: []string{"FinanceCosts", "InterestExpense"}},
 	"rd":  {gaap: []string{"ResearchAndDevelopmentExpense", "ResearchAndDevelopmentExpenseExcludingAcquiredInProcessCost"}, ifrs: []string{"ResearchAndDevelopmentExpense"}},
 	"sga": {gaap: []string{"SellingGeneralAndAdministrativeExpense"}, ifrs: []string{"SellingGeneralAndAdministrativeExpense"}},
-	"buyback": {gaap: []string{"PaymentsForRepurchaseOfCommonStock", "PaymentsForRepurchaseOfEquity"},
+	"buyback": {strictFlow: true, gaap: []string{"PaymentsForRepurchaseOfEquity", "PaymentsForRepurchaseOfCommonStock"},
 		ifrs: []string{"PaymentsToAcquireOrRedeemEntitysShares"}},
-	"dividends": {gaap: []string{"PaymentsOfDividends", "PaymentsOfDividendsCommonStock"},
+	// Only a reported issuance cash flow qualifies. Option exercises and compensation expense
+	// on their own cannot establish total share issuance proceeds.
+	"issuance":         {strictFlow: true, gaap: []string{"ProceedsFromIssuanceOrSaleOfEquity"}, ifrs: []string{"ProceedsFromIssuingShares"}},
+	"common_issuance":  {strictFlow: true, gaap: []string{"ProceedsFromIssuanceOfCommonStock"}},
+	"common_buyback":   {strictFlow: true, gaap: []string{"PaymentsForRepurchaseOfCommonStock"}},
+	"common_dividends": {strictFlow: true, gaap: []string{"PaymentsOfDividendsCommonStock"}},
+	"dividends": {strictFlow: true, gaap: []string{"PaymentsOfDividends", "PaymentsOfDividendsCommonStock"},
 		ifrs: []string{"DividendsPaidClassifiedAsFinancingActivities", "DividendsPaid"}},
 	"tax":         {gaap: []string{"IncomeTaxExpenseBenefit"}, ifrs: []string{"IncomeTaxExpenseContinuingOperations"}},
 	"pretax":      {gaap: []string{"IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest", "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"}, ifrs: []string{"ProfitLossBeforeTax"}},
@@ -175,11 +182,12 @@ var specs = map[string]spec{
 var annualForms = map[string]bool{"10-K": true, "10-K/A": true, "10-KT": true, "20-F": true, "20-F/A": true, "40-F": true, "40-F/A": true}
 
 type fact struct {
-	Start string  `json:"start"`
-	End   string  `json:"end"`
-	Val   float64 `json:"val"`
-	Form  string  `json:"form"`
-	Filed string  `json:"filed"`
+	Accession string  `json:"accn"`
+	Start     string  `json:"start"`
+	End       string  `json:"end"`
+	Val       float64 `json:"val"`
+	Form      string  `json:"form"`
+	Filed     string  `json:"filed"`
 }
 
 type concept struct {
@@ -280,7 +288,7 @@ func buildCompany(ff factsFile, maxYears int) *model.Company {
 		}
 		merged := map[string]float64{}
 		for _, name := range conceptsFor(s) {
-			for end, v := range annualValues(decodeConcept(facts[name]), unit, s.instant) {
+			for end, v := range annualValues(s.concept(facts[name]), unit, s.instant) {
 				old, ok := merged[end]
 				switch {
 				case !ok:
@@ -344,8 +352,41 @@ func buildCompany(ff factsFile, maxYears int) *model.Company {
 		}
 		y.FCF = model.F(*y.OCF - capex)
 	}
-	return &model.Company{Currency: currency, Taxonomy: taxonomy, Years: years,
+	c := &model.Company{Currency: currency, Taxonomy: taxonomy, Years: years,
 		TTM: buildTTM(facts, conceptsFor, taxonomy, currency, values, years)}
+	setShareComparisons(c, facts, values["ocf"], conceptsFor(specs["ocf"]))
+	checkIssuanceScope(c, facts)
+	return c
+}
+
+// Separate cash receipts may overlap the reported share line. Companyfacts does not
+// carry calculation trees. A broad US-GAAP equity total already includes those receipts.
+func checkIssuanceScope(c *model.Company, facts map[string]json.RawMessage) {
+	tags := []string{"ProceedsFromStockOptionsExercised", "ProceedsFromSaleOfTreasuryStock", "ProceedsFromIssuanceOfSharesUnderIncentiveAndShareBasedCompensationPlansIncludingStockOptions"}
+	if c.Taxonomy == "ifrs-full" {
+		tags = []string{"ProceedsFromExerciseOfOptions", "ProceedsFromSaleOrIssueOfTreasuryShares", "ProceedsFromIssuingOtherEquityInstruments"}
+	}
+	var other []fact
+	for _, name := range tags {
+		if cc := decodeConcept(facts[name]); cc != nil {
+			other = append(other, cc.Units[c.Currency]...)
+		}
+	}
+	for _, periods := range [][]model.Year{c.Years, c.TTM} {
+		for i := range periods {
+			y := &periods[i]
+			if y.CommonStockCash == nil && (c.Taxonomy != "ifrs-full" || y.ShareIssuance == nil) {
+				continue
+			}
+			prior := shiftYears(y.End, -1)
+			earliest := parseDay(prior).AddDate(0, 0, -7).Format(time.DateOnly)
+			if slices.ContainsFunc(other, func(f fact) bool {
+				return f.Val != 0 && f.Start >= earliest && prior < f.End && f.End <= y.End
+			}) {
+				y.CommonStockCash, y.ShareIssuance = nil, nil
+			}
+		}
+	}
 }
 
 // debt takes the largest of the alternative totals, since a missing component only ever
@@ -392,6 +433,32 @@ func decodeConcept(raw json.RawMessage) *concept {
 		return nil
 	}
 	return &c
+}
+
+// A nil XBRL value cannot certify zero repurchases, dividends or issuance.
+func (s spec) concept(raw json.RawMessage) *concept {
+	if !s.strictFlow || raw == nil {
+		return decodeConcept(raw)
+	}
+	var source struct {
+		Units map[string][]struct {
+			fact
+			Amount *float64 `json:"val"`
+		} `json:"units"`
+	}
+	if json.Unmarshal(raw, &source) != nil {
+		return nil
+	}
+	c := &concept{Units: map[string][]fact{}}
+	for unit, rows := range source.Units {
+		for _, row := range rows {
+			if row.Amount != nil {
+				row.fact.Val = *row.Amount
+				c.Units[unit] = append(c.Units[unit], row.fact)
+			}
+		}
+	}
+	return c
 }
 
 func hasAnnual(facts map[string]json.RawMessage, names []string) bool {
@@ -458,6 +525,13 @@ func yearLong(start, end string) bool {
 // for the period (flow) or at its end (balance sheet).
 func setExtras(y *model.Year, get func(field string) *float64) {
 	y.SBC, y.DA, y.Interest, y.RD, y.SGA = get("sbc"), get("da"), get("interest"), get("rd"), get("sga")
+	y.ShareIssuance = get("issuance")
+	if y.ShareIssuance == nil {
+		proceeds, repurchases := get("common_issuance"), get("common_buyback")
+		if proceeds != nil && *proceeds >= 0 && repurchases != nil && *repurchases >= 0 {
+			y.CommonStockCash = &model.CommonStockCash{Proceeds: *proceeds, Repurchases: *repurchases, Dividends: get("common_dividends")}
+		}
+	}
 	y.Buyback, y.Dividends, y.Tax, y.Pretax = get("buyback"), get("dividends"), get("tax"), get("pretax")
 	y.Assets, y.CurAssets, y.CurLiab, y.Retained = get("assets"), get("cur_assets"), get("cur_liab"), get("retained")
 	y.Inventory, y.Receivables, y.Goodwill, y.Intangibles = get("inventory"), get("receivables"), get("goodwill"), get("intangibles")

@@ -69,22 +69,28 @@ export function ProMetrics({ a }: { a?: Analysis }) {
         {roic && <div className="score"><span>ROIC（投入资本回报率）</span><b className={roic.tone}>{fmt(roic, roic.value)}</b><small>{roic.asOf} · {roic.note}</small></div>}
       </div>
       <details className="metric-details"><summary>全部专业指标与历史走势</summary><div className="mgroups">
-        {a.groups.map((g) => (
-          <div key={g.title} className="mgroup">
-            <h4>{g.title}</h4>
-            {g.metrics.map((m) => (
-              <div key={m.name} className="mrow" title={m.note}>
-                <span className="mname">{m.name}</span>
-                <Spark m={m} />
-                <span className={`mval ${m.tone}`}>
-                  {m.tone === "bad" ? "✕ " : m.tone === "warn" ? "! " : ""}
-                  {fmt(m, m.value)}
-                </span>
-                <small className="mnote">{m.note}{m.asOf && !m.asOf.startsWith("TTM") && m.series && m.series.some((p) => p.ttm) ? `（最新值来自 ${m.asOf}，季报未披露该项）` : ""}</small>
-              </div>
-            ))}
-          </div>
-        ))}
+        {a.groups.map((g) => {
+          const shareholder = g.title === "股东回报与稀释";
+          const legacy = shareholder && g.metrics.some((m) => m.name === "回购 / 股权激励");
+          return (
+            <div key={g.title} className="mgroup">
+              <h4>{g.title}</h4>
+              {legacy && <p className="small muted">这份结果使用旧口径。点击「更新最新数据」刷新财报后可查看毛现金分配、净现金分配和股数变化。</p>}
+              {shareholder && !legacy && <p className="small muted">{g.metrics[0]?.asOf} · 未知表示本期缺少可比股数、现金流项目或可靠市值。</p>}
+              {!legacy && g.metrics.map((m) => (
+                <div key={m.name} className="mrow" title={m.note}>
+                  <span className="mname">{m.name}</span>
+                  <Spark m={m} />
+                  <span className={`mval ${m.tone}`}>
+                    {m.tone === "bad" ? "✕ " : m.tone === "warn" ? "! " : ""}
+                    {shareholder && m.value == null ? "未知" : fmt(m, m.value)}
+                  </span>
+                  <small className="mnote">{m.note}{m.asOf && !m.asOf.startsWith("TTM") && m.series && m.series.some((p) => p.ttm) ? `（最新值来自 ${m.asOf}，季报未披露该项）` : ""}</small>
+                </div>
+              ))}
+            </div>
+          );
+        })}
       </div></details>
     </div>
   );

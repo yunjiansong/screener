@@ -21,12 +21,16 @@ type Year struct {
 	// capex/revenue; FCF then uses the estimate.
 	CapexImputed bool     `json:"capexImputed,omitempty"`
 	FCF          *float64 `json:"fcf,omitempty"`
-	Shares       *float64 `json:"shares,omitempty"`
-	Cash         *float64 `json:"cash,omitempty"` // cash + short-term investments
-	Debt         *float64 `json:"debt,omitempty"` // interest-bearing debt excluding leases
+	Shares       *float64 `json:"shares,omitempty"` // weighted average, diluted where available
+	Cash         *float64 `json:"cash,omitempty"`   // cash + short-term investments
+	Debt         *float64 `json:"debt,omitempty"`   // interest-bearing debt excluding leases
 	Equity       *float64 `json:"equity,omitempty"`
 
 	// Items used only by the professional metrics (screen.Analysis).
+	ShareComparison *ShareComparison `json:"shareComparison,omitempty"`
+	ShareIssuance   *float64         `json:"shareIssuance,omitempty"` // reported cash proceeds, in reporting currency
+	CommonStockCash *CommonStockCash `json:"commonStockCash,omitempty"`
+
 	SBC         *float64 `json:"sbc,omitempty"`       // share-based compensation
 	DA          *float64 `json:"da,omitempty"`        // depreciation & amortization
 	Interest    *float64 `json:"interest,omitempty"`  // interest expense
@@ -45,6 +49,23 @@ type Year struct {
 	Receivables *float64 `json:"receivables,omitempty"`
 	Goodwill    *float64 `json:"goodwill,omitempty"`
 	Intangibles *float64 `json:"intangibles,omitempty"`
+}
+
+// CommonStockCash is the ordinary-share scope when total equity issuance is unavailable.
+type CommonStockCash struct {
+	Proceeds    float64  `json:"proceeds"`
+	Repurchases float64  `json:"repurchases"`
+	Dividends   *float64 `json:"dividends,omitempty"`
+}
+
+// ShareComparison keeps the two counts used for one YoY observation on the same share basis.
+type ShareComparison struct {
+	Current    float64 `json:"current"`
+	Prior      float64 `json:"prior"`
+	CurrentEnd string  `json:"currentEnd"`
+	PriorEnd   string  `json:"priorEnd"`
+	Basis      string  `json:"basis"` // outstanding, basicAverage or dilutedAverage
+	Accession  string  `json:"accession"`
 }
 
 type Company struct {

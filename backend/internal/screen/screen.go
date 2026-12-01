@@ -662,7 +662,7 @@ func hints(e *Evaluation) []Hint {
 		h = append(h, Hint{"internal", fmt.Sprintf("5 年经营现金流仅占账面净利的 %.0f%%，利润含金量偏弱", *v*100)})
 	}
 	if s := e.Quality.ShareChange; s != nil && *s > 0.10 {
-		h = append(h, Hint{"internal", "过去 5 年总股本累计稀释 " + pct(s)})
+		h = append(h, Hint{"internal", "过去 5 年加权平均股数累计增加（近似） " + pct(s)})
 	}
 	if v := e.Valuation; v != nil && v.FCFChangeSinceHigh != nil && v.Drawdown <= -0.25 && *v.FCFChangeSinceHigh >= 0 {
 		dd := -v.Drawdown
