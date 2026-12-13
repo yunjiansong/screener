@@ -19,7 +19,7 @@ func TestSteadyCompanyAfterSelloff(t *testing.T) {
 	for y := 2016; y <= 2025; y++ {
 		c.Years = append(c.Years, model.Year{End: time.Date(y, 12, 31, 0, 0, 0, 0, time.UTC).Format(time.DateOnly),
 			Revenue: model.F(1000), GrossProfit: model.F(600), OpIncome: model.F(250), OCF: model.F(220), Capex: model.F(20),
-			FCF: model.F(200), Cash: model.F(500), Debt: model.F(100), Equity: model.F(800), Shares: model.F(100)})
+			SBC: model.F(0), FCF: model.F(200), Cash: model.F(500), Debt: model.F(100), Equity: model.F(800), Shares: model.F(100)})
 	}
 	// Monthly bars: flat at 100 for ~9 years, then 50 for the last 12 months.
 	var bars []yahoo.Bar
@@ -54,11 +54,18 @@ func TestSteadyCompanyAfterSelloff(t *testing.T) {
 	approx(t, "median", *v.Median, 25)       // most history at price 100
 	approx(t, "target", *v.Target, 25)       // median, under the 30x cap
 	approx(t, "upside", *v.Upside, 1.0)      // 25 / 12.5 - 1
-	approx(t, "downside", *v.Downside, -0.2) // multiple holds at 12.5, FCF -20%
+	approx(t, "downside", *v.Downside, -0.2) // 10 × trough owner FCF of 200, against market cap of 2500
 	approx(t, "convexity", *v.Convexity, 5)
 	approx(t, "fcf yield", *v.FCFYield, 0.08)
 	if *v.Percentile > 0.15 {
 		t.Errorf("percentile = %.2f, want near the bottom of history", *v.Percentile)
+	}
+	approx(t, "owner P/FCF", *v.OwnerMultiple, 12.5)
+	approx(t, "cash after reserve and haircut", v.CashCredit, (500-100-30)*0.5)
+	cfg.Quality.MinScore = 101
+	blocked := Evaluate(c, m, cfg, now)
+	if blocked.Stage != 0 || blocked.Valuation.Convexity != nil || blocked.Valuation.Target != nil || blocked.Valuation.Upside != nil || blocked.Analysis.Value.Median != nil {
+		t.Fatal("L1 failure retained a historical re-rating signal")
 	}
 	if e.Quality.Score < 80 {
 		t.Errorf("quality score = %.0f, want high for a steady net-cash business", e.Quality.Score)
@@ -125,7 +132,7 @@ func TestTTMOverridesStaleAnnual(t *testing.T) {
 	cfg.Dislocation.MinMarketCapUSD = 0
 	e := Evaluate(c, m, cfg, now)
 	v := e.Valuation
-	approx(t, "normalized FCF", v.NormFCFUSD, 440.0/3)
+	approx(t, "normalized FCF", v.NormFCFUSD, 40)
 	approx(t, "latest vs avg", *v.LatestFCFvsAvg, 40/(440.0/3))
 	if v.Basis != "TTM 截至 2026-09-30" {
 		t.Errorf("basis = %q", v.Basis)
@@ -225,7 +232,10 @@ func TestTodayUsesLatestFX(t *testing.T) {
 	approx(t, "normalized FCF", e.Valuation.NormFCFUSD, 1400/6.5)
 	approx(t, "FCF change since high", *e.Valuation.FCFChangeSinceHigh, 0) // flat in CNY
 	if e.Analysis.ReverseDCF != nil {
-		approx(t, "EV", e.Analysis.ReverseDCF.EVUSD, 2500+(700-3500)/6.5)
+		if e.Analysis.ReverseDCF.ByMarketCap == nil {
+			t.Fatal("missing market-cap reverse DCF")
+		}
+		approx(t, "EV", e.Analysis.ReverseDCF.EVUSD, 2500-(3500-700-210)*0.5/6.5)
 	}
 }
 

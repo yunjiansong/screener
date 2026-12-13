@@ -75,11 +75,19 @@ func abs(n int) int {
 // lookup finds a duration whose end is within tolEnd days of end and whose start is within
 // 7 days of start (52/53-week fiscal calendars drift by a few days).
 func lookup(m map[span]float64, start, end string, tolEnd int) (float64, bool) {
+	if v, ok := m[span{start, end}]; ok {
+		return v, true
+	}
 	best, found, bestDist := 0.0, false, 1<<30
+	var bestSpan span
 	for k, v := range m {
 		de, ds := abs(daysBetween(k.end, end)), abs(daysBetween(k.start, start))
-		if de <= tolEnd && ds <= 7 && de+ds < bestDist {
-			best, found, bestDist = v, true, de+ds
+		if de > tolEnd || ds > 7 {
+			continue
+		}
+		distance := de + ds
+		if distance < bestDist || distance == bestDist && (k.end < bestSpan.end || k.end == bestSpan.end && k.start > bestSpan.start) {
+			best, found, bestDist, bestSpan = v, true, distance, k
 		}
 	}
 	return best, found
@@ -120,14 +128,18 @@ func buildTTM(facts map[string]json.RawMessage, conceptsFor func(spec) []string,
 
 	// Latest quarter: the newest 10-Q year-to-date OCF fact that starts right after a fiscal year end.
 	latest := ""
+	quarterEnds := map[string]bool{}
 	for _, name := range conceptsFor(specs["ocf"]) {
 		cc := decodeConcept(facts[name])
 		if cc == nil {
 			continue
 		}
 		for _, f := range cc.Units[currency] {
-			if quarterlyForms[f.Form] && f.Start != "" && f.End > lastFY && f.End > latest &&
-				abs(daysBetween(lastFY, f.Start)-1) <= 7 && daysBetween(f.Start, f.End) < 340 {
+			if !quarterlyForms[f.Form] || f.Start == "" || f.Start >= f.End || daysBetween(f.Start, f.End) >= 340 {
+				continue
+			}
+			quarterEnds[f.End] = true
+			if f.End > lastFY && f.End > latest && abs(daysBetween(lastFY, f.Start)-1) <= 7 {
 				latest = f.End
 			}
 		}
@@ -181,7 +193,8 @@ func buildTTM(facts map[string]json.RawMessage, conceptsFor func(spec) []string,
 	// ttmFlow computes FY(F) + YTD(E) − YTD(E−1y) for one field; false if any piece is missing.
 	ttmFlow := func(field, end string) (float64, bool) {
 		fy := fyBefore(fyEnds, end)
-		fyPrev := fyBefore(fyEnds, shiftYears(end, -1))
+		priorEnd := fiscalEndNear(quarterEnds, shiftYears(end, -1))
+		fyPrev := fyBefore(fyEnds, priorEnd)
 		if fy == "" || fyPrev == "" {
 			return 0, false
 		}
@@ -190,7 +203,7 @@ func buildTTM(facts map[string]json.RawMessage, conceptsFor func(spec) []string,
 			return 0, false
 		}
 		cur, ok1 := lookup(flows[field], dayAfter(fy), end, 3)
-		prev, ok2 := lookup(flows[field], dayAfter(fyPrev), shiftYears(end, -1), 10)
+		prev, ok2 := lookup(flows[field], dayAfter(fyPrev), priorEnd, 3)
 		if !ok1 || !ok2 {
 			return 0, false
 		}
@@ -231,9 +244,10 @@ func buildTTM(facts map[string]json.RawMessage, conceptsFor func(spec) []string,
 
 	var out []model.Year
 	for k := 2; k >= 0; k-- {
-		end := shiftYears(latest, -k)
+		end := fiscalEndNear(quarterEnds, shiftYears(latest, -k))
 		ocf, ok := ttmFlow("ocf", end)
 		if !ok {
+			out = nil // keep only a consecutive suffix ending with the latest quarter
 			continue
 		}
 		y := model.Year{End: end, TTM: true, OCF: model.F(ocf), Revenue: opt("revenue", end), OpIncome: opt("op_income", end),
@@ -244,24 +258,59 @@ func buildTTM(facts map[string]json.RawMessage, conceptsFor func(spec) []string,
 		y.Capex = maxOf(opt("capex", end), opt("capex_agg", end))
 		capex := orZero(y.Capex)
 		if y.Capex == nil && len(ratios) > 0 && y.Revenue != nil {
-			capex, y.CapexImputed = ratios[len(ratios)/2]**y.Revenue, true
+			capex, y.CapexImputed = medianCapexRatio(ratios)**y.Revenue, true
 		}
 		y.FCF = model.F(ocf - capex)
-		y.Cash = model.F(orZero(point("cash", end)) + orZero(point("st_invest", end)))
+		y.Cash = cashBalance(point, end)
 		y.Equity = point("equity", end)
-		pget := func(field, e string) *float64 { return point(field, e) }
-		y.Debt = model.F(debt(pget, end))
+		y.Debt = debt(point, end)
 		setExtras(&y, func(f string) *float64 {
 			if specs[f].instant {
 				return point(f, end)
 			}
 			return opt(f, end)
 		})
-		// Weighted shares are duration facts; take whichever period ends at the quarter.
-		for kk, v := range flows["shares"] {
-			if abs(daysBetween(kk.end, end)) <= 3 {
-				y.Shares = model.F(v)
+		// Only compare balance sheets about one fiscal quarter apart.
+		var quarterStart string
+		for s, value := range flows["sbc"] {
+			if s.end == end && daysBetween(s.start, s.end) >= 70 && daysBetween(s.start, s.end) <= 105 && s.start > quarterStart {
+				quarterStart = s.start
+				y.QuarterSBC = model.F(value)
+			}
+		}
+		streak := 0
+		for i := 0; i < 2; i++ {
+			current := parseDay(end).AddDate(0, -3*i, 0).Format(time.DateOnly)
+			prior := parseDay(end).AddDate(0, -3*(i+1), 0).Format(time.DateOnly)
+			cash, oldCash := cashBalance(point, current), cashBalance(point, prior)
+			debtNow, oldDebt := debt(point, current), debt(point, prior)
+			if cash == nil || oldCash == nil || debtNow == nil || oldDebt == nil {
 				break
+			}
+			net, oldNet := *cash-*debtNow, *oldCash-*oldDebt
+			if oldNet <= 0 {
+				break
+			}
+			delta := net/oldNet - 1
+			if i == 0 {
+				y.NetCashQoQ = model.F(delta)
+			}
+			if delta >= -0.1 || *debtNow <= *oldDebt {
+				break
+			}
+			streak++
+		}
+		y.CashStress = streak == 2
+		// Match the isolated-quarter basis used by Yahoo. A 10-Q can disclose both
+		// year-to-date and quarterly weighted shares for the same closing date.
+		shareStart := ""
+		for period, shares := range flows["shares"] {
+			if period.end != end || period.start <= shareStart || shares <= 0 {
+				continue
+			}
+			if days := daysBetween(period.start, end); days >= 75 && days <= 105 {
+				shareStart = period.start
+				y.Shares = model.F(shares)
 			}
 		}
 		out = append(out, y)
@@ -269,6 +318,60 @@ func buildTTM(facts map[string]json.RawMessage, conceptsFor func(spec) []string,
 	// Only the latest period is required; earlier ones are dropped if a gap breaks the series.
 	if len(out) == 0 || out[len(out)-1].End != latest {
 		return nil
+	}
+	return out
+}
+
+// Foreign filers can disclose individual tagged quarters without filing a US 10-Q.
+func foreignQuarterFacts(facts map[string]json.RawMessage, names func(spec) []string, taxonomy, currency, fy string) map[string]model.QuarterOverride {
+	values := map[string]map[string]float64{}
+	for _, field := range []string{"capex", "capex_agg", "sbc", "restricted"} {
+		s := specs[field]
+		s.strictFlow = true
+		dst := map[string]float64{}
+		for _, tag := range names(s) {
+			cc := s.concept(facts[tag])
+			byEnd := map[string]float64{}
+			if s.instant {
+				byEnd = instants(cc, currency)
+			} else {
+				for period, v := range durations(cc, currency) {
+					days := daysBetween(period.start, period.end)
+					if days >= 70 && days <= 110 {
+						byEnd[period.end] = v
+					}
+				}
+			}
+			for end, v := range byEnd {
+				if end < fy || v < 0 {
+					continue
+				}
+				if old, ok := dst[end]; !ok {
+					dst[end] = v
+				} else if s.sumGAAP && taxonomy == "us-gaap" {
+					dst[end] = old + v
+				}
+			}
+		}
+		values[field] = dst
+	}
+	out := map[string]model.QuarterOverride{}
+	for field, vs := range values {
+		for date, v := range vs {
+			o := out[date]
+			o.End = date
+			switch field {
+			case "capex", "capex_agg":
+				if o.Capex == nil || v > *o.Capex {
+					o.Capex = model.F(v)
+				}
+			case "sbc":
+				o.SBC = model.F(v)
+			case "restricted":
+				o.RestrictedCash = model.F(v)
+			}
+			out[date] = o
+		}
 	}
 	return out
 }

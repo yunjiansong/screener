@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"math"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,10 +15,17 @@ import (
 	"time"
 
 	"stockscreener/internal/config"
+	"stockscreener/internal/pipeline"
 	"stockscreener/internal/profile"
 	"stockscreener/internal/screen"
 	"stockscreener/internal/store"
 	"stockscreener/internal/yahoo"
+)
+
+type (
+	BatchTarget  = store.BatchTarget
+	BatchCompany = store.BatchCompany
+	BatchStatus  = store.BatchStatus
 )
 
 type Settings struct {
@@ -60,29 +66,16 @@ func LoadSettings(raw json.RawMessage) Settings {
 	return s
 }
 
-type job struct {
-	CIK     int    `json:"cik"`
-	Ticker  string `json:"ticker"`
-	Kind    string `json:"kind"`              // diagnosis | rollup | xpulse
-	Trigger string `json:"trigger"`           // manual | schedule | alert:… | auto | batch
-	Engine  string `json:"engine"`            // resolved when queued (X pulse is always Grok)
-	SkillID int64  `json:"skillId,omitempty"` // kind "skill"
-	auto    bool   // counts against MaxPerDay
-	done    chan error
-}
-
-// Engines have independent queues; Codex uses three workers for batch throughput.
+// Runner coordinates durable SQLite AI jobs across per-engine workers.
 type Runner struct {
-	st     *store.Store
-	cfg    config.Config
-	yahoo  *yahoo.Client
-	pc     profile.Clients
-	work   string
-	queues map[string]chan job
-	mu     sync.Mutex
-	queued map[string]job  // key cik/kind/engine → job waiting or running
-	active map[string]*job // job key → running job
-	batch  *BatchStatus
+	st      *store.Store
+	cfg     config.Config
+	yahoo   *yahoo.Client
+	pc      profile.Clients
+	work    string
+	wake    map[string]chan struct{}
+	mu      sync.Mutex
+	cancels map[int64]context.CancelFunc
 	// settings overrides the stored settings (tests).
 	settings func() Settings
 	// Peers returns the peer comparison for a ticker in prompt form (set by the API server).
@@ -94,12 +87,19 @@ func New(cfg config.Config, st *store.Store, yc *yahoo.Client, pc profile.Client
 	if err != nil {
 		work = filepath.Join(cfg.DataDir, "ai")
 	}
-	r := &Runner{st: st, cfg: cfg, yahoo: yc, pc: pc, work: work, queues: map[string]chan job{},
-		queued: map[string]job{}, active: map[string]*job{}}
+	wake := make(map[string]chan struct{}, len(Engines))
 	for _, e := range Engines {
-		r.queues[e] = make(chan job, 300)
+		wake[e] = make(chan struct{}, 1)
 	}
-	return r
+	return &Runner{
+		st:      st,
+		cfg:     cfg,
+		yahoo:   yc,
+		pc:      pc,
+		work:    work,
+		wake:    wake,
+		cancels: map[int64]context.CancelFunc{},
+	}
 }
 
 func (r *Runner) Settings() Settings {
@@ -110,84 +110,107 @@ func (r *Runner) Settings() Settings {
 	return LoadSettings(raw)
 }
 
-func key(cik int, kind, engine string) string { return fmt.Sprintf("%d/%s/%s", cik, kind, engine) }
-
-// keyOf: the de-duplication key; each skill counts as its own kind.
-func keyOf(j job) string {
-	if j.Kind == "skill" {
-		return key(j.CIK, fmt.Sprintf("skill:%d", j.SkillID), j.Engine)
+func (r *Runner) signalAll() {
+	for _, ch := range r.wake {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
-	return key(j.CIK, j.Kind, j.Engine)
 }
 
 // Kinds of job, in display order.
-var Kinds = []string{"diagnosis", "rollup", "xpulse"}
-
-// Enqueue adds a job unless the same company/kind/engine is already waiting. It reports whether it was added.
-// engine "" uses the configured default (X pulse always uses Grok).
-func (r *Runner) Enqueue(cik int, ticker, kind, trigger, engine string) bool {
-	return r.enqueue(job{CIK: cik, Ticker: strings.ToUpper(ticker), Kind: kind, Trigger: trigger, Engine: engine,
-		auto: trigger != "manual" && trigger != "batch"})
-}
+var Kinds = []string{"diagnosis", "rollup", "xpulse", "moat"}
 
 func ValidEngine(e string) bool { return validEngine(e) }
-
-// manualOnly engines run only when the person asks for them (limited quota): never in
-// batches, schedules, alert-triggered or automatic runs.
-var manualOnly = map[string]bool{"claude": true}
-
-func ManualOnly(e string) bool { return manualOnly[e] }
 
 // autoEngine is the engine for runs the person did not start: the default, unless that
 // one is manual-only, in which case Codex.
 func (r *Runner) autoEngine() string {
-	if e := r.Settings().Engine; !manualOnly[e] {
+	if e := r.Settings().Engine; !ManualOnly(e) {
 		return e
 	}
 	return "codex"
 }
 
-func (r *Runner) enqueue(j job) bool {
-	if j.Kind == "xpulse" {
-		j.Engine = "grok"
-	} else if !validEngine(j.Engine) {
-		if j.Trigger == "manual" {
-			j.Engine = r.Settings().Engine
+func (r *Runner) resolveEngine(kind, trigger, engine string) string {
+	if kind == "xpulse" {
+		return "grok"
+	}
+	if !validEngine(engine) {
+		if trigger == "manual" {
+			engine = r.Settings().Engine
 		} else {
-			j.Engine = r.autoEngine()
+			engine = r.autoEngine()
 		}
 	}
-	if manualOnly[j.Engine] && j.Trigger != "manual" {
-		log.Printf("diagnose: %s %s: %s 只在手动触发时使用，改用 %s", j.Ticker, j.Kind, j.Engine, r.autoEngine())
-		j.Engine = r.autoEngine()
+	if ManualOnly(engine) && trigger != "manual" {
+		log.Printf("diagnose: %s (%s): %s 只在手动触发时使用，改用 %s", kind, trigger, engine, r.autoEngine())
+		engine = r.autoEngine()
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	k := keyOf(j)
-	if _, dup := r.queued[k]; dup {
-		return false
-	}
-	select {
-	case r.queues[j.Engine] <- j:
-		r.queued[k] = j
-		return true
-	default:
-		return false
-	}
+	return engine
 }
 
-// run queues a job and waits for it to finish (used by batches).
-func (r *Runner) runAndWait(ctx context.Context, j job) error {
-	j.done = make(chan error, 1)
-	if !r.enqueue(j) {
-		return fmt.Errorf("已在队列中")
+// Enqueue adds a durable job unless the same company/kind/engine is already waiting or running.
+func (r *Runner) Enqueue(cik int, ticker, kind, trigger, engine string) bool {
+	return r.enqueue(store.AIJob{
+		CIK:     cik,
+		Ticker:  strings.ToUpper(ticker),
+		Kind:    kind,
+		Trigger: trigger,
+		Engine:  engine,
+		Auto:    trigger != "manual" && trigger != "batch",
+	})
+}
+
+func (r *Runner) enqueue(j store.AIJob) bool {
+	j.Engine = r.resolveEngine(j.Kind, j.Trigger, j.Engine)
+	_, added, err := r.st.EnqueueAIJob(j)
+	if err != nil {
+		log.Printf("diagnose: enqueue %s %s: %v", j.Ticker, j.Kind, err)
+		return false
 	}
-	select {
-	case err := <-j.done:
+	if added {
+		r.signalAll()
+	}
+	return added
+}
+
+// StartBatch persists a multi-company DAG batch (optional xpulse -> parallel diagnoses -> optional rollup)
+// in SQLite and wakes workers immediately.
+func (r *Runner) StartBatch(_ context.Context, targets []BatchTarget, engines []string, xpulse, rollup bool) error {
+	var keep []string
+	for _, e := range engines {
+		if ManualOnly(e) {
+			return fmt.Errorf("%s 只在手动触发时使用，不能用于批量诊断", e)
+		}
+		if e != "grok" && validEngine(e) && !slices.Contains(keep, e) {
+			keep = append(keep, e)
+		}
+	}
+	if len(keep) == 0 {
+		return fmt.Errorf("没有可用于批量诊断的模型")
+	}
+	rollup = rollup && len(keep) > 1
+	rollupEngine := r.autoEngine()
+	if !slices.Contains(keep, rollupEngine) {
+		rollupEngine = keep[0]
+	}
+	if _, err := r.st.CreateAIBatch(targets, keep, xpulse, rollup, rollupEngine); err != nil {
 		return err
-	case <-ctx.Done():
-		return ctx.Err()
 	}
+	r.signalAll()
+	return nil
+}
+
+// CancelBatch cancels all queued jobs in the active batch, allowing in-flight jobs to wrap up.
+func (r *Runner) CancelBatch() error {
+	_, _, err := r.st.CancelAIBatch()
+	if err != nil {
+		return err
+	}
+	r.signalAll()
+	return nil
 }
 
 type PendingJob struct {
@@ -199,15 +222,18 @@ type PendingJob struct {
 
 // Pending lists the company's jobs waiting or running.
 func (r *Runner) Pending(cik int) []PendingJob {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := []PendingJob{}
-	for _, j := range r.queued {
-		if j.CIK != cik {
-			continue
-		}
-		a := r.active[keyOf(j)]
-		out = append(out, PendingJob{j.Kind, j.Engine, a != nil && keyOf(*a) == keyOf(j), j.SkillID})
+	jobs, err := r.st.PendingAIJobs(cik)
+	if err != nil {
+		return []PendingJob{}
+	}
+	out := make([]PendingJob, 0, len(jobs))
+	for _, j := range jobs {
+		out = append(out, PendingJob{
+			Kind:    j.Kind,
+			Engine:  j.Engine,
+			Active:  j.Status == "running",
+			SkillID: j.SkillID,
+		})
 	}
 	order := func(k string) int { return slices.Index(slices.Concat(Kinds, []string{"skill"}), k) }
 	slices.SortFunc(out, func(a, b PendingJob) int {
@@ -223,34 +249,38 @@ func (r *Runner) Pending(cik int) []PendingJob {
 }
 
 type Status struct {
-	Settings Settings        `json:"settings"`
-	Engines  []EngineStatus  `json:"engines"`
-	Queue    int             `json:"queue"`
-	Active   map[string]*job `json:"active"`
-	Today    int             `json:"today"` // runs started today (all triggers)
-	Batch    *BatchStatus    `json:"batch"`
+	Settings Settings                `json:"settings"`
+	Engines  []EngineStatus          `json:"engines"`
+	Queue    int                     `json:"queue"`
+	Active   map[string]*store.AIJob `json:"active"`
+	Today    int                     `json:"today"` // runs started today (all triggers)
+	Batch    *BatchStatus            `json:"batch"`
 }
 
-// Status reports settings, queues and the batch; withEngines also probes each CLI (slow).
-func (r *Runner) Status(ctx context.Context, withEngines bool) Status {
-	r.mu.Lock()
-	act := map[string]*job{}
-	for e, j := range r.active {
-		if j != nil {
-			act[e] = j
-		}
+func activeKey(j store.AIJob) string {
+	if j.Kind == "skill" {
+		return fmt.Sprintf("%d/skill:%d/%s", j.CIK, j.SkillID, j.Engine)
 	}
-	var b *BatchStatus
-	if r.batch != nil {
-		cp := *r.batch
-		cp.Companies = append([]BatchCompany(nil), r.batch.Companies...)
-		b = &cp
+	return fmt.Sprintf("%d/%s/%s", j.CIK, j.Kind, j.Engine)
+}
+
+// Status reports settings, durable queue state, and the latest batch; withEngines checks local executables.
+func (r *Runner) Status(_ context.Context, withEngines bool) Status {
+	queueCount, runningJobs, _ := r.st.AIQueueSnapshot()
+	act := make(map[string]*store.AIJob, len(runningJobs))
+	for _, j := range runningJobs {
+		act[activeKey(*j)] = j
 	}
-	st := Status{Settings: r.Settings(), Queue: len(r.queued), Active: act, Batch: b}
-	r.mu.Unlock()
-	for _, e := range Engines {
-		if withEngines {
-			st.Engines = append(st.Engines, engineStatus(ctx, e))
+	batch, _ := r.st.LatestAIBatchStatus()
+	st := Status{
+		Settings: r.Settings(),
+		Queue:    queueCount,
+		Active:   act,
+		Batch:    batch,
+	}
+	if withEngines {
+		for _, e := range Engines {
+			st.Engines = append(st.Engines, engineStatus(e))
 		}
 	}
 	st.Today, _ = r.st.DiagnosesSince(dayStart())
@@ -262,15 +292,11 @@ func dayStart() string {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location()).UTC().Format(time.RFC3339)
 }
 
-// Loop starts three Codex workers, one per other engine, and schedules watchlist checks.
+// Loop starts adapter-configured workers per engine and schedules watchlist checks.
 func (r *Runner) Loop(ctx context.Context) {
-	for _, e := range Engines {
-		workers := 1
-		if e == "codex" {
-			workers = 3
-		}
-		for i := 0; i < workers; i++ {
-			go r.worker(ctx, e)
+	for _, a := range adapters {
+		for i := 0; i < a.Concurrency(); i++ {
+			go r.worker(ctx, a.Name())
 		}
 	}
 	tick := time.NewTicker(15 * time.Minute)
@@ -319,33 +345,57 @@ func (r *Runner) AlertFired(cik int, ticker string, rules []string) {
 }
 
 func (r *Runner) worker(ctx context.Context, engine string) {
-	q := r.queues[engine]
+	wake := r.wake[engine]
+	poll := time.NewTicker(2 * time.Second)
+	defer poll.Stop()
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return
-		case j := <-q:
-			r.mu.Lock()
-			r.active[keyOf(j)] = &j
-			r.mu.Unlock()
-			err := r.runJob(ctx, j)
-			r.mu.Lock()
-			delete(r.active, keyOf(j))
-			delete(r.queued, keyOf(j))
-			r.mu.Unlock()
-			if j.done != nil {
-				j.done <- err
+		}
+		j, err := r.st.ClaimNextAIJob(engine)
+		if err != nil {
+			log.Printf("diagnose: claim %s: %v", engine, err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-poll.C:
 			}
-			if err != nil {
-				log.Printf("diagnose: %s %s %s (%s): %v", j.Ticker, j.Kind, j.Engine, j.Trigger, err)
+			continue
+		}
+		if j == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wake:
+			case <-poll.C:
 			}
+			continue
+		}
+		jobCtx, cancel := context.WithCancel(ctx)
+		r.mu.Lock()
+		r.cancels[j.ID] = cancel
+		r.mu.Unlock()
+
+		runErr := r.runJob(jobCtx, *j)
+
+		cancel()
+		r.mu.Lock()
+		delete(r.cancels, j.ID)
+		r.mu.Unlock()
+
+		if _, ferr := r.st.FinishAIJob(j.ID, runErr); ferr != nil {
+			log.Printf("diagnose: finish job %d (%s): %v", j.ID, j.Ticker, ferr)
+		}
+		r.signalAll()
+		if runErr != nil {
+			log.Printf("diagnose: %s %s %s (%s): %v", j.Ticker, j.Kind, j.Engine, j.Trigger, runErr)
 		}
 	}
 }
 
-func (r *Runner) runJob(ctx context.Context, j job) error {
+func (r *Runner) runJob(ctx context.Context, j store.AIJob) error {
 	set := r.Settings()
-	if j.auto {
+	if j.Auto {
 		if n, _ := r.st.DiagnosesSince(dayStart()); n >= set.MaxPerDay {
 			return fmt.Errorf("今天的自动诊断已达上限 %d 次，跳过", set.MaxPerDay)
 		}
@@ -366,12 +416,14 @@ func (r *Runner) runJob(ctx context.Context, j job) error {
 	var res json.RawMessage
 	var err error
 	switch j.Kind {
+	case "moat", "diagnosis":
+		res, d.Model, err = r.runCoreSpec(ctx, o, j.Kind, &d)
 	case "rollup":
 		res, d.Model, err = r.rollup(ctx, o, &d)
 	case "xpulse":
 		res, d.Model, err = r.xpulse(ctx, o, &d)
 	default:
-		res, d.Model, err = r.diagnose(ctx, o, &d)
+		err = fmt.Errorf("未知诊断类型 %q", j.Kind)
 	}
 	d.DurationMs = time.Since(start).Milliseconds()
 	if err != nil {
@@ -381,9 +433,9 @@ func (r *Runner) runJob(ctx context.Context, j job) error {
 	if _, serr := r.st.SaveDiagnosis(d); serr != nil {
 		return serr
 	}
-	if err == nil && j.Kind == "diagnosis" && set.AutoRollup {
+	if err == nil && j.Kind == "diagnosis" && j.BatchID == 0 && set.AutoRollup {
 		if hist, _ := r.st.Diagnoses(j.CIK, "diagnosis", 20); countOK(hist) >= 2 {
-			r.enqueue(job{CIK: j.CIK, Ticker: j.Ticker, Kind: "rollup", Trigger: "auto", auto: true}) // auto engine, never manual-only
+			r.enqueue(store.AIJob{CIK: j.CIK, Ticker: j.Ticker, Kind: "rollup", Trigger: "auto", Auto: true})
 		}
 	}
 	return err
@@ -401,13 +453,16 @@ func countOK(ds []store.Diagnosis) int {
 
 // inputs: everything a prompt about one company is built from.
 type inputs struct {
-	e     *screen.Evaluation
-	p     *profile.Profile
-	j     *store.Judgement
-	last  *store.Diagnosis
-	pulse *store.Diagnosis
-	live  *liveQuote
-	peers map[string]any
+	peerBars map[string][]yahoo.Bar
+	daily    []yahoo.Bar
+	asof     string
+	e        *screen.Evaluation
+	p        *profile.Profile
+	j        *store.Judgement
+	last     *store.Diagnosis
+	pulse    *store.Diagnosis
+	live     *liveQuote
+	peers    map[string]any
 }
 
 // Prompt builds the diagnosis prompt for a company (also offered for copy-paste into a chat).
@@ -416,7 +471,17 @@ func (r *Runner) Prompt(ctx context.Context, cik int) (string, *screen.Evaluatio
 	if err != nil {
 		return "", nil, nil, err
 	}
-	return buildPrompt(r.cfg.Convexity, in.e, in.p, in.j, in.last, in.pulse, in.live, in.peers, time.Now()), in.e, in.live, nil
+	spec, _ := SpecByID("diagnosis")
+	in.asof = time.Now().Format(time.DateOnly)
+	view, err := spec.BuildView(in)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	body, err := json.Marshal(view)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return spec.Instructions + "\n" + string(body), in.e, in.live, nil
 }
 
 func (r *Runner) gather(ctx context.Context, cik int) (*inputs, error) {
@@ -432,6 +497,10 @@ func (r *Runner) gather(ctx context.Context, cik int) (*inputs, error) {
 	if err := json.Unmarshal(raw, &e); err != nil {
 		return nil, err
 	}
+	pipeline.WithMarketContext(ctx, r.cfg, r.yahoo, &e)
+	if !e.HasSnapshot() {
+		return nil, fmt.Errorf("请先更新最新数据以生成财报快照")
+	}
 	pctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	p := profile.Build(pctx, r.pc, profile.Company{CIK: e.CIK, Ticker: e.Ticker, Name: e.Name})
 	cancel()
@@ -439,22 +508,14 @@ func (r *Runner) gather(ctx context.Context, cik int) (*inputs, error) {
 	var last *store.Diagnosis
 	if hist, _ := r.st.Diagnoses(cik, "diagnosis", 10); len(hist) > 0 {
 		for i := range hist {
-			if hist[i].Error == "" {
+			if hist[i].Error == "" && store.MatchesFiling(hist[i].FilingHash, hist[i].SnapshotID, e.FilingHash, e.SnapshotID) {
 				last = &hist[i]
 				break
 			}
 		}
 	}
 	var live *liveQuote
-	if r.yahoo != nil {
-		if ch, err := r.yahoo.DailyChartFresh(ctx, e.Ticker, 30*time.Minute); err == nil && len(ch.Bars) > 0 {
-			live = &liveQuote{Price: ch.Price, AsOf: ch.Bars[len(ch.Bars)-1].Date}
-			if v := e.Valuation; v != nil && v.High5y > 0 {
-				live.Drawdown = ch.Price/math.Max(v.High5y, ch.Price) - 1
-			}
-		}
-	}
-	var pulse *store.Diagnosis // a recent X pulse is part of the evidence
+	var pulse *store.Diagnosis
 	if xs, _ := r.st.Diagnoses(cik, "xpulse", 5); len(xs) > 0 {
 		for i := range xs {
 			if xs[i].Error == "" && xs[i].At >= time.Now().AddDate(0, 0, -10).UTC().Format(time.RFC3339) {
@@ -470,32 +531,53 @@ func (r *Runner) gather(ctx context.Context, cik int) (*inputs, error) {
 	return &inputs{e: &e, p: p, j: j, last: last, pulse: pulse, live: live, peers: peers}, nil
 }
 
-func (r *Runner) diagnose(ctx context.Context, o runOpts, d *store.Diagnosis) (json.RawMessage, string, error) {
-	prompt, e, live, err := r.Prompt(ctx, d.CIK)
-	if err != nil {
-		return nil, o.Model, err
-	}
+func populateDiagMeta(e *screen.Evaluation, live *liveQuote, d *store.Diagnosis) {
+	d.FilingHash = e.FilingHash
+	d.SnapshotID = e.SnapshotID
+	d.Basis = e.Latest().End
 	if v := e.Valuation; v != nil {
-		d.Basis, d.Price = v.Basis, v.Price
+		d.Basis = v.Basis
 	}
+	d.Price = e.CurrentPrice()
 	if live != nil {
 		d.Price = live.Price
 	}
-	out, err := run(ctx, o, r.work, prompt, diagnosisSchema)
+}
+
+func (r *Runner) runCoreSpec(ctx context.Context, o runOpts, specID string, d *store.Diagnosis) (json.RawMessage, string, error) {
+	spec, ok := SpecByID(specID)
+	if !ok {
+		return nil, o.Model, fmt.Errorf("未知分析规格 %q", specID)
+	}
+	in, err := r.gather(ctx, d.CIK)
+	if err != nil {
+		return nil, o.Model, err
+	}
+	populateDiagMeta(in.e, in.live, d)
+	in.asof = time.Now().Format(time.DateOnly)
+	view, err := spec.BuildView(in)
+	if err != nil {
+		return nil, o.Model, err
+	}
+	body, err := json.Marshal(view)
+	if err != nil {
+		return nil, o.Model, err
+	}
+	out, err := run(ctx, o, r.work, spec.Instructions+"\n"+string(body), spec.Schema)
 	if err != nil {
 		return nil, o.Model, err
 	}
 	if m, err := json.Marshal(out.Meta); err == nil {
 		d.Meta = m
 	}
-	var res Result
-	if err := json.Unmarshal(out.JSON, &res); err != nil || res.Summary == "" {
-		return out.JSON, out.Model, fmt.Errorf("返回结果缺少必要字段")
+	res := out.JSON
+	if spec.Validate != nil {
+		res, err = spec.Validate(out.JSON)
+		if err != nil {
+			return out.JSON, out.Model, err
+		}
 	}
-	if err := validateMoats(res.Moats); err != nil {
-        return out.JSON, out.Model, err
-    }
-	return normalizeFalsifiers(out.JSON), out.Model, nil
+	return res, out.Model, nil
 }
 
 func (r *Runner) rollup(ctx context.Context, o runOpts, d *store.Diagnosis) (json.RawMessage, string, error) {
@@ -503,9 +585,23 @@ func (r *Runner) rollup(ctx context.Context, o runOpts, d *store.Diagnosis) (jso
 	if err != nil {
 		return nil, o.Model, err
 	}
+	latest, err := r.st.LatestDoneRun()
+	if err != nil || latest == nil {
+		return nil, o.Model, fmt.Errorf("缺少当前快照")
+	}
+	raw, err := r.st.DetailByCIK(latest.ID, d.CIK)
+	var current screen.Evaluation
+	if err != nil || json.Unmarshal(raw, &current) != nil || !current.HasSnapshot() {
+		return nil, o.Model, fmt.Errorf("请先更新财报快照")
+	}
+	if current.FilingHash == "" {
+		current.FilingHash = current.Company.FilingHash()
+	}
+	d.FilingHash = current.FilingHash
+	d.SnapshotID = current.SnapshotID
 	ok := hist[:0:0]
 	for _, h := range hist {
-		if h.Error == "" {
+		if h.Error == "" && store.MatchesFiling(h.FilingHash, h.SnapshotID, d.FilingHash, d.SnapshotID) {
 			ok = append(ok, h)
 		}
 	}
@@ -514,23 +610,19 @@ func (r *Runner) rollup(ctx context.Context, o runOpts, d *store.Diagnosis) (jso
 	}
 	d.Basis, d.Price = ok[0].Basis, ok[0].Price
 	name := d.Ticker
-	if run, _ := r.st.LatestDoneRun(); run != nil {
-		if raw, _ := r.st.DetailByCIK(run.ID, d.CIK); raw != nil {
-			var head struct {
-				Name string `json:"name"`
-			}
-			_ = json.Unmarshal(raw, &head)
-			name = head.Name
-		}
+	if current.Name != "" {
+		name = current.Name
 	}
-	out, err := run(ctx, o, r.work, buildRollupPrompt(d.Ticker, name, ok, time.Now()), rollupSchema)
+	spec, _ := SpecByID("rollup")
+	out, err := run(ctx, o, r.work, buildRollupPrompt(d.Ticker, name, ok, time.Now()), spec.Schema)
 	if err != nil {
 		return nil, o.Model, err
 	}
 	if m, err := json.Marshal(out.Meta); err == nil {
 		d.Meta = m
 	}
-	return normalizeFalsifiers(out.JSON), out.Model, nil
+	res, err := spec.Validate(out.JSON)
+	return res, out.Model, err
 }
 
 // xpulse asks Grok, with X and web search, what X has been saying about the company in the last 30 days.
@@ -547,10 +639,16 @@ func (r *Runner) xpulse(ctx context.Context, o runOpts, d *store.Diagnosis) (jso
 	if err := json.Unmarshal(raw, &e); err != nil {
 		return nil, o.Model, err
 	}
+	d.FilingHash = e.FilingHash
+	if d.FilingHash == "" && e.SnapshotID != "" {
+		d.FilingHash = e.Company.FilingHash()
+	}
+	d.SnapshotID = e.SnapshotID
 	if v := e.Valuation; v != nil {
 		d.Basis, d.Price = v.Basis, v.Price
 	}
-	out, err := run(ctx, o, r.work, buildXPulsePrompt(&e, time.Now()), xpulseSchema)
+	spec, _ := SpecByID("xpulse")
+	out, err := run(ctx, o, r.work, buildXPulsePrompt(&e, time.Now()), spec.Schema)
 	if err != nil {
 		return nil, o.Model, err
 	}

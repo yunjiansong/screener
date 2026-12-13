@@ -3,6 +3,8 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+
+	"stockscreener/internal/model"
 )
 
 // AI diagnoses: every run (manual, scheduled, alert-triggered) is kept, so the history can be
@@ -32,6 +34,8 @@ CREATE TABLE IF NOT EXISTS ai_settings (
 );`
 
 type Diagnosis struct {
+	FilingHash string          `json:"filingHash,omitempty"`
+	SnapshotID string          `json:"snapshotId,omitempty"`
 	ID         int64           `json:"id"`
 	CIK        int             `json:"cik"`
 	Ticker     string          `json:"ticker"`
@@ -59,9 +63,9 @@ func (s *Store) SaveDiagnosis(d Diagnosis) (int64, error) {
 	if d.Meta == nil {
 		d.Meta = json.RawMessage("{}")
 	}
-	r, err := s.db.Exec(`INSERT INTO ai_diagnosis(cik,ticker,at,kind,trigger,engine,model,basis,price,result_json,duration_ms,error,meta_json)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, d.CIK, d.Ticker, d.At, d.Kind, d.Trigger, d.Engine, d.Model, d.Basis, d.Price,
-		string(d.Result), d.DurationMs, d.Error, string(d.Meta))
+	r, err := s.db.Exec(`INSERT INTO ai_diagnosis(cik,ticker,at,kind,trigger,engine,model,basis,price,result_json,duration_ms,error,meta_json,snapshot_id,filing_hash)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, d.CIK, d.Ticker, d.At, d.Kind, d.Trigger, d.Engine, d.Model, d.Basis, d.Price,
+		string(d.Result), d.DurationMs, d.Error, string(d.Meta), d.SnapshotID, d.FilingHash)
 	if err != nil {
 		return 0, err
 	}
@@ -70,7 +74,7 @@ func (s *Store) SaveDiagnosis(d Diagnosis) (int64, error) {
 
 // Diagnoses returns a company's history, newest first; kind "" means all kinds.
 func (s *Store) Diagnoses(cik int, kind string, limit int) ([]Diagnosis, error) {
-	rows, err := s.db.Query(`SELECT id,cik,ticker,at,kind,trigger,engine,model,basis,price,result_json,duration_ms,error,meta_json
+	rows, err := s.db.Query(`SELECT id,cik,ticker,at,kind,trigger,engine,model,basis,price,result_json,duration_ms,error,meta_json,snapshot_id,filing_hash
 		FROM ai_diagnosis WHERE cik=? AND (?='' OR kind=?) ORDER BY id DESC LIMIT ?`, cik, kind, kind, limit)
 	if err != nil {
 		return nil, err
@@ -81,7 +85,7 @@ func (s *Store) Diagnoses(cik int, kind string, limit int) ([]Diagnosis, error) 
 		var d Diagnosis
 		var res, meta string
 		if err := rows.Scan(&d.ID, &d.CIK, &d.Ticker, &d.At, &d.Kind, &d.Trigger, &d.Engine, &d.Model, &d.Basis, &d.Price,
-			&res, &d.DurationMs, &d.Error, &meta); err != nil {
+			&res, &d.DurationMs, &d.Error, &meta, &d.SnapshotID, &d.FilingHash); err != nil {
 			return nil, err
 		}
 		d.Result = json.RawMessage(res)
@@ -141,9 +145,52 @@ type Verdict struct {
 	At         string `json:"at"`
 }
 
-// AIBriefs returns the digest for every company with at least one successful run.
-func (s *Store) AIBriefs() (map[int]*AIBrief, error) {
-	rows, err := s.db.Query(`SELECT cik, kind, engine, at, result_json FROM ai_diagnosis WHERE error='' ORDER BY id DESC`)
+// MatchesFiling compares financial facts across price refreshes and accepts an exact
+// snapshot match for older records that lack a filing hash.
+func MatchesFiling(recFiling, recSnap, curFiling, curSnap string) bool {
+	if curFiling != "" && recFiling != "" {
+		return recFiling == curFiling
+	}
+	return curSnap != "" && recSnap == curSnap
+}
+
+// AIBriefs returns current-filing diagnoses and the latest sentiment for a screen run.
+func (s *Store) AIBriefs(runID int64) (map[int]*AIBrief, error) {
+	type identity struct {
+		FilingHash string
+		SnapshotID string
+	}
+	current := make(map[int]identity)
+	facts, err := s.db.Query(`SELECT cik, detail_json FROM evaluations WHERE run_id=? AND cik IN
+		(SELECT DISTINCT cik FROM ai_diagnosis WHERE error='' AND kind IN ('diagnosis','rollup','xpulse'))`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer facts.Close()
+	for facts.Next() {
+		var cik int
+		var raw []byte
+		var id identity
+		if err := facts.Scan(&cik, &raw); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &id); err != nil {
+			return nil, err
+		}
+		if id.FilingHash == "" && id.SnapshotID != "" {
+			var company model.Company
+			if err := json.Unmarshal(raw, &company); err != nil {
+				return nil, err
+			}
+			id.FilingHash = company.FilingHash()
+		}
+		current[cik] = id
+	}
+	if err := facts.Err(); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT cik,kind,engine,at,result_json,filing_hash,snapshot_id FROM ai_diagnosis
+		WHERE error='' AND kind IN ('diagnosis','rollup','xpulse') ORDER BY id DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -151,9 +198,13 @@ func (s *Store) AIBriefs() (map[int]*AIBrief, error) {
 	out := map[int]*AIBrief{}
 	for rows.Next() {
 		var cik int
-		var kind, engine, at, res string
-		if err := rows.Scan(&cik, &kind, &engine, &at, &res); err != nil {
+		var kind, engine, at, res, filing, snapshot string
+		if err := rows.Scan(&cik, &kind, &engine, &at, &res, &filing, &snapshot); err != nil {
 			return nil, err
+		}
+		id, ok := current[cik]
+		if !ok || (kind != "xpulse" && !MatchesFiling(filing, snapshot, id.FilingHash, id.SnapshotID)) {
+			continue
 		}
 		b := out[cik]
 		if b == nil {
@@ -184,5 +235,36 @@ func (s *Store) AIBriefs() (map[int]*AIBrief, error) {
 			}
 		}
 	}
+	for _, b := range out {
+		for _, v := range b.Engines {
+			if b.Rollup != nil && v.At > b.Rollup.At {
+				b.Rollup = nil
+				break
+			}
+		}
+	}
 	return out, rows.Err()
+}
+
+// Stance uses the current rollup or the plurality of engines. Ties follow the
+// same engine order shown in the company list and detail.
+func (b *AIBrief) Stance() string {
+	if b.Rollup != nil && b.Rollup.Stance != "" {
+		return b.Rollup.Stance
+	}
+	order := []string{"codex", "claude", "agy", "grok"}
+	count := map[string]int{}
+	for _, engine := range order {
+		if stance := b.Engines[engine].Stance; stance != "" {
+			count[stance]++
+		}
+	}
+	var best string
+	for _, engine := range order {
+		stance := b.Engines[engine].Stance
+		if count[stance] > count[best] {
+			best = stance
+		}
+	}
+	return best
 }

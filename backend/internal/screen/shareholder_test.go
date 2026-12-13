@@ -112,9 +112,28 @@ func TestShareholderLatestPeriodAndLegacyShares(t *testing.T) {
 	checkReturn(t, rows, "加权平均股数同比（近似）", model.F(-0.01))
 	checkReturn(t, rows, "期末在外股数同比", nil)
 	// Yahoo stores the last annual weighted count on a newer TTM for other modules.
+	// TTM history stays nil where TTM lacks the item, while headline summary values fall back
+	// to the latest disclosed annual report with explicit period attribution.
 	c.TTM = []model.Year{{End: "2026-06-30", TTM: true, Source: "yahoo", Shares: y.Shares}}
 	rows = shareholderRows(t, c, v, 1)
-	for _, name := range []string{"期末在外股数同比", "加权平均股数同比（近似）", "毛现金分配收益率", "净股东收益率（现金口径）"} {
+	checkReturn(t, rows, "加权平均股数同比（近似）", model.F(-0.01))
+	if rows["加权平均股数同比（近似）"].AsOf != "2025-12-31" {
+		t.Errorf("fallback AsOf on weighted shares = %s, want 2025-12-31", rows["加权平均股数同比（近似）"].AsOf)
+	}
+	for _, tc := range []struct {
+		name string
+		want float64
+	}{
+		{"分红收益率", 0.02},
+		{"毛回购收益率", 0.10},
+		{"毛现金分配收益率", 0.12},
+	} {
+		checkReturn(t, rows, tc.name, model.F(tc.want))
+		if rows[tc.name].AsOf != "2025-12-31" || !strings.Contains(rows[tc.name].Note, "2025-12-31") {
+			t.Errorf("%s expected 2025-12-31 fallback attribution, got AsOf=%q Note=%q", tc.name, rows[tc.name].AsOf, rows[tc.name].Note)
+		}
+	}
+	for _, name := range []string{"期末在外股数同比", "净回购收益率（现金口径）", "净股东收益率（现金口径）"} {
 		checkReturn(t, rows, name, nil)
 		if !strings.Contains(rows[name].AsOf, "2026-06-30") {
 			t.Errorf("current period on %s = %s", name, rows[name].AsOf)
@@ -123,6 +142,17 @@ func TestShareholderLatestPeriodAndLegacyShares(t *testing.T) {
 	history := rows["加权平均股数同比（近似）"].Series
 	if len(history) != 2 || history[0].V == nil || history[1].V != nil {
 		t.Fatalf("expected historical proxy followed by an unknown TTM: %+v", history)
+	}
+	// When TTM discloses exact period-end shares, do not fall back to an older weighted proxy.
+	c.TTM[0].ShareComparison = &model.ShareComparison{Basis: "outstanding", Prior: 100, Current: 95}
+	rows = shareholderRows(t, c, v, 1)
+	checkReturn(t, rows, "期末在外股数同比", model.F(-0.05))
+	if !strings.Contains(rows["期末在外股数同比"].AsOf, "2026-06-30") {
+		t.Errorf("TTM outstanding AsOf = %s", rows["期末在外股数同比"].AsOf)
+	}
+	checkReturn(t, rows, "加权平均股数同比（近似）", nil)
+	if !strings.Contains(rows["加权平均股数同比（近似）"].AsOf, "2026-06-30") {
+		t.Errorf("suppressed weighted proxy AsOf = %s", rows["加权平均股数同比（近似）"].AsOf)
 	}
 }
 

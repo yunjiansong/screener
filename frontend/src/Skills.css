@@ -1,0 +1,38 @@
+.skills-page .skill-edit {
+  min-width: 0;
+  margin: 0;
+}
+
+.skills-page .skill-item,
+.skills-page .skill-actions,
+.skills-page .preview-row {
+  overflow-wrap: anywhere;
+}
+
+.skills-page div.skill-item {
+  cursor: default;
+}
+
+.skills-page .field-row,
+.skills-page .field-row > span {
+  flex-wrap: wrap;
+}
+
+.skills-page .skill-edit input,
+.skills-page .skill-edit textarea {
+  min-width: 0;
+}
+
+.skills-page .include-row .check input {
+  height: auto;
+  padding: 0;
+}
+
+@media (max-width: 900px) {
+  .skills-page .skills-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .skills-page .skill-edit {
+    padding: 14px;
+  }
+}

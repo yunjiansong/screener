@@ -43,7 +43,18 @@ func DefaultSettings() Settings {
 func LoadSettings(raw json.RawMessage) Settings {
 	s := DefaultSettings()
 	if raw != nil {
-		_ = json.Unmarshal(raw, &s)
+		// An absent defaults block (legacy settings) keeps the initial rules.
+		// A saved block replaces them: omitempty drops rules the user cleared.
+		stored := struct {
+			Settings
+			Defaults *Rules `json:"defaults"`
+		}{Settings: s}
+		if json.Unmarshal(raw, &stored) == nil {
+			s = stored.Settings
+			if stored.Defaults != nil {
+				s.Defaults = *stored.Defaults
+			}
+		}
 	}
 	if p := os.Getenv("SMTP_PASSWORD"); p != "" {
 		s.SMTP.Password = p

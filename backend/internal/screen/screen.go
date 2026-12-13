@@ -2,18 +2,22 @@
 //
 //	Layer 1 quality     – durable cash generation, margins/ROIC as moat footprints, sane balance sheet
 //	Layer 2 dislocation – price far below its 5y high and cheap vs its own history, fundamentals intact
-//	Layer 3 convexity   – re-rating upside to the median multiple vs downside to the 10th percentile
+//	Layer 3 convexity   – re-rating upside to a capped median multiple vs trough owner FCF downside
 //	Layer 4 judgement   – external vs internal cause; the system only offers hints, the human decides
 package screen
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"stockscreener/internal/config"
 	"stockscreener/internal/model"
+	"stockscreener/internal/trend"
 	"stockscreener/internal/yahoo"
 )
 
@@ -40,15 +44,15 @@ func near(v *float64, threshold float64, atLeast bool) bool {
 
 // nearIn is near for bounded ratios, where the margin is a share of the room between the
 // threshold and the natural bound (e.g. "≥ 90% of the 3y high" has only 10 points of room).
-func nearIn(v *float64, threshold, room float64, atLeast bool) bool {
+func nearIn(v *float64, threshold, room float64, minimum bool) bool {
 	if v == nil {
 		return false
 	}
 	m := room * nearMargin
-	if atLeast {
-		return *v >= threshold && *v < threshold+m
+	if minimum {
+		return atLeast(v, threshold) && *v < threshold+m
 	}
-	return *v <= threshold && *v > threshold-m
+	return atMost(v, threshold) && *v > threshold-m
 }
 
 type Hint struct {
@@ -68,6 +72,7 @@ type Quality struct {
 	RevenueCAGR    *float64 `json:"revenueCagr"`
 	NetDebtToFCF   *float64 `json:"netDebtToFcf"`
 	NetCash        bool     `json:"netCash"`
+	NetCashFloor   *float64 `json:"netCashFloor,omitempty"` // cash less all liabilities, when interest-bearing debt is not separately tagged
 	ShareChange    *float64 `json:"shareChange"`
 	// From ai-berkshire's quality-screen ("去劣" rules); warnings only, never fail L1.
 	InterestCover *float64 `json:"interestCover,omitempty"` // latest operating income ÷ interest expense
@@ -76,6 +81,7 @@ type Quality struct {
 }
 
 type Point struct {
+	OwnerMultiple  *float64 `json:"ownerMultiple,omitempty"`
 	Date           string   `json:"date"`
 	Price          float64  `json:"price"`
 	Multiple       *float64 `json:"multiple,omitempty"`
@@ -83,11 +89,22 @@ type Point struct {
 }
 
 type Valuation struct {
+	OwnerMedian        *float64 `json:"ownerMedian,omitempty"`
+	OwnerPercentile    *float64 `json:"ownerPercentile,omitempty"`
+	OwnerMultiple      *float64 `json:"ownerMultiple,omitempty"`
+	DownsidePrice      *float64 `json:"downsidePrice,omitempty"`
+	TroughMultiple     float64  `json:"troughMultiple,omitempty"`
+	MaxTargetMultiple  float64  `json:"maxTargetMultiple,omitempty"`
+	CashCredit         float64  `json:"cashCredit"` // USD, signed
+	ReserveRate        float64  `json:"reserveRate"`
+	CashFactor         float64  `json:"cashFactor"`
+	AnchorCut          bool     `json:"anchorCut"`
 	Price              float64  `json:"price"`
 	High5y             float64  `json:"high5y"`
 	Drawdown           float64  `json:"drawdown"`
 	MarketCapUSD       float64  `json:"marketCapUsd"`
 	MarketCapEstimated bool     `json:"marketCapEstimated"`
+	MarketCapBasis     string   `json:"marketCapBasis,omitempty"`
 	NormFCFUSD         float64  `json:"normFcfUsd"`
 	FCFYield           *float64 `json:"fcfYield"`
 	Multiple           *float64 `json:"multiple"`
@@ -109,6 +126,7 @@ type Valuation struct {
 
 // Market is the per-company market data; nil fields mean the source returned nothing.
 type Market struct {
+	Daily      *yahoo.Chart
 	Chart      *yahoo.Chart
 	MarketCaps yahoo.MarketCaps
 	Profile    *yahoo.Profile
@@ -117,7 +135,112 @@ type Market struct {
 	Errors     []string
 }
 
+type MarketQuote struct {
+	Price        float64          `json:"price"`
+	Date         string           `json:"date"`
+	Cap          float64          `json:"marketCapUsd,omitempty"`
+	CapEstimated bool             `json:"marketCapEstimated,omitempty"`
+	High         float64          `json:"high5y,omitempty"`
+	Drawdown     *float64         `json:"drawdown,omitempty"`
+	SMA          map[int]*float64 `json:"sma,omitempty"`
+}
+
+func QuoteFrom(m *Market, now time.Time) *MarketQuote {
+	if m == nil {
+		return nil
+	}
+	q := &MarketQuote{}
+	if m.Daily != nil {
+		ds := trend.Build(m.Daily, now).Daily.Points
+		if len(ds) > 0 {
+			last := ds[len(ds)-1]
+			q.Price, q.Date, q.SMA = last.Close, last.Date, last.SMA
+		}
+	}
+	if ch := m.Chart; ch != nil {
+		if ch.Price > 0 && (q.Price == 0 || (ch.PriceDate != "" && ch.PriceDate > q.Date)) {
+			// Only the source quote timestamp identifies a trading day. Monthly
+			// bar timestamps can be month starts or a synthetic last point.
+			q.Price, q.Date, q.SMA = ch.Price, ch.PriceDate, nil
+		}
+	}
+	if ch := m.Chart; ch != nil && len(ch.Bars) > 1 {
+		cutoff := now.AddDate(-5, 0, 0).Format(time.DateOnly)
+		for i, b := range ch.Bars {
+			if lastInMonth(ch.Bars, i) && b.Date >= cutoff {
+				q.High = math.Max(q.High, b.Close)
+			}
+		}
+		q.High = math.Max(q.High, q.Price)
+		if q.High > 0 && q.Price > 0 {
+			q.Drawdown = model.F(q.Price/q.High - 1)
+		}
+		if cap := m.MarketCaps.Latest; cap != nil {
+			if base := priceAt(ch.Bars, cap.AsOf); base > 0 {
+				q.Cap = cap.Value * q.Price / base
+			}
+		}
+	}
+	if q.Cap == 0 && m.MarketCaps.Latest != nil {
+		q.Cap = m.MarketCaps.Latest.Value
+	}
+	if q.Price <= 0 && q.Cap <= 0 {
+		return nil
+	}
+	return q
+}
+
+// CompanyQuote supplements an absent cap only when the 20-F explicitly links
+// the listed ADS to ordinary shares. Keep estimates out of reported history.
+func CompanyQuote(c *model.Company, m *Market, now time.Time) *MarketQuote {
+	q := QuoteFrom(m, now)
+	if q != nil && q.Cap == 0 && q.Price > 0 {
+		if count, _ := adsCount(c, m.Chart, q.Date); count > 0 {
+			q.Cap, q.CapEstimated = q.Price*count, true
+		}
+	}
+	return q
+}
+
+func adsCount(c *model.Company, ch *yahoo.Chart, date string) (float64, string) {
+	if ch == nil || ch.Currency != "USD" || len(c.Years) == 0 {
+		return 0, ""
+	}
+	fy := c.Years[len(c.Years)-1]
+	s := fy.ShareComparison
+	if s == nil || s.Accession == "" || s.Basis != "outstanding" || s.CurrentEnd != fy.End || s.Current <= 0 || s.OrdinaryPerADS <= 0 {
+		return 0, ""
+	}
+	// A stale, undated or pre-filing quote cannot establish a current cap.
+	asOf, err := time.Parse(time.DateOnly, date)
+	reports := c.CashHistory[fy.End]
+	if err != nil || len(reports) != 1 || fy.End < asOf.AddDate(0, -18, 0).Format(time.DateOnly) {
+		return 0, ""
+	}
+	if filed, err := time.Parse(time.DateOnly, reports[0].Filed); err != nil || filed.After(asOf) || reports[0].Filed < fy.End {
+		return 0, ""
+	}
+	count := s.Current / s.OrdinaryPerADS
+	if !(count > 0) || math.IsInf(count, 0) {
+		return 0, ""
+	}
+	return count, fmt.Sprintf("SEC 20-F（%s）期末在外普通股 %.0f 股 ÷ %g 股/ADS × 美股价格", fy.End, s.Current, s.OrdinaryPerADS)
+}
+
+func (e *Evaluation) CurrentPrice() float64 {
+	if e.Quote != nil && e.Quote.Price > 0 {
+		return e.Quote.Price
+	}
+	if e.Valuation != nil {
+		return e.Valuation.Price
+	}
+	return 0
+}
+
 type Evaluation struct {
+	Quote      *MarketQuote `json:"quote,omitempty"`
+	FilingHash string       `json:"filingHash,omitempty"`
+	SnapshotID string       `json:"snapshotId,omitempty"`
 	model.Company
 	Sector    string     `json:"sector"`
 	Industry  string     `json:"industry"`
@@ -134,19 +257,50 @@ type Evaluation struct {
 	FX float64 `json:"fx,omitempty"`
 }
 
+// Seal computes both FilingHash (financial facts only, stable across price refreshes)
+// and SnapshotID (complete persisted evaluation including market quote and peer hints).
+func (e *Evaluation) Seal() error {
+	e.FilingHash = e.Company.FilingHash()
+	e.SnapshotID = ""
+	raw, err := json.Marshal(e)
+	if err == nil {
+		e.SnapshotID = fmt.Sprintf("%x", sha256.Sum256(raw))
+	}
+	return err
+}
+
+// HasSnapshot reports whether this evaluation was produced with a sealed financial identity.
+func (e *Evaluation) HasSnapshot() bool {
+	return e != nil && (e.FilingHash != "" || e.SnapshotID != "")
+}
+
 // Evaluate runs layer 1 always, and layers 2-3 when market data is supplied.
 func Evaluate(c *model.Company, m *Market, cfg config.Config, now time.Time) *Evaluation {
 	e := &Evaluation{Company: *c}
+	if issue := c.Latest().DataIssue; issue != "" {
+		e.TTM = slices.Clone(c.TTM)
+		if len(e.TTM) > 0 {
+			e.TTM[len(e.TTM)-1].FCF = nil
+			e.TTM[len(e.TTM)-1].Capex = nil
+		}
+		e.Notes = []string{issue}
+		c = &e.Company
+
+	}
+	e.FilingHash = c.FilingHash()
 	e.Quality, e.Checks = quality(c, cfg.Quality, now)
+	if y := c.Years[len(c.Years)-1]; y.CapexAccession != "" {
+		e.Notes = append(e.Notes, "年度资本开支取自 SEC 20-F 原文的设备、软件及无形资产购置合计（申报号 "+y.CapexAccession+"）。")
+	}
 	if t := c.TTM; len(t) > 0 && t[len(t)-1].Source == "yahoo" {
 		e.Notes = append(e.Notes, "该公司不披露美股季报（10-Q），最新滚动 12 个月数据（截至 "+t[len(t)-1].End+"）由 Yahoo 近 4 季加总，与年报审计口径可能略有出入")
 	}
 	if latest := c.Latest(); len(c.TTM) == 0 && latest.End < now.AddDate(0, -6, 0).Format(time.DateOnly) {
-		e.Notes = append(e.Notes, "财报数据停留在 "+latest.End+"（该公司不披露季报，近半年经营变化请重点结合新闻排查）")
+		e.Notes = append(e.Notes, "估值采用截至 "+latest.End+" 的年报，未纳入此后的季度变化。")
 	}
 	if latest := c.Latest(); latest.CapexImputed {
 		e.Notes = append(e.Notes, "近 12 个月未单独披露资本开支，自由现金流按历史常态的「资本开支 ÷ 收入」比例估算")
-	} else if latest.Capex == nil {
+	} else if latest.Capex == nil && latest.DataIssue == "" {
 		e.Notes = append(e.Notes, "财报未单列资本开支科目，自由现金流暂按经营现金流计（可能偏乐观）")
 	}
 	if m != nil {
@@ -154,27 +308,59 @@ func Evaluate(c *model.Company, m *Market, cfg config.Config, now time.Time) *Ev
 		if m.Profile != nil {
 			e.Sector, e.Industry = m.Profile.Sector, m.Profile.Industry
 		}
+		e.Quote = CompanyQuote(c, m, now)
 		var notes []string
-		e.Valuation, notes = valuation(c, m, cfg.Convexity, now)
+		if c.Latest().DataIssue == "" {
+			e.Valuation, notes = valuation(c, m, cfg.Convexity, now)
+		}
 		e.Notes = append(e.Notes, notes...)
-		e.Checks = append(e.Checks, dislocation(e, m, cfg.Dislocation)...)
+		if v := e.Valuation; v != nil && stage(e.Checks, false) == 0 {
+			v.Target, v.Upside, v.Convexity = nil, nil, nil
+		}
+		e.Checks = append(e.Checks, dislocation(e, m, cfg.Dislocation, notes)...)
 		e.Checks = append(e.Checks, convexity(e.Valuation, cfg.Convexity)...)
 	}
 	fx := 1.0
-	if m != nil {
-		fx = spotFX(m, c.Latest().End)
-	}
-	e.Analysis = analyze(c, e.Valuation, fx)
-	if c.Currency != "USD" && m != nil && (len(m.FX) > 0 || m.FXSpot > 0) {
+	if c.Currency != "USD" {
+		fx = 0
+		if m != nil {
+			fx = spotFX(m, c.Latest().End)
+		}
 		e.FX = fx
 	}
+	e.Analysis = analyze(c, e.Valuation, fx)
+	if e.Valuation == nil && e.Quote != nil && e.Quote.Cap > 0 && fx > 0 {
+		e.Analysis.ZScore = altman(c.Latest(), e.Quote.Cap*fx)
+	}
 	e.Stage = stage(e.Checks, m != nil)
+	if e.Stage == 0 && e.Analysis.Value != nil {
+		e.Analysis.Value.Median = nil
+	}
 	e.Score = e.Quality.Score * 0.5
 	if v := e.Valuation; v != nil && v.Convexity != nil {
 		e.Score += 5 * math.Min(*v.Convexity, 10)
 	}
 	e.Hints = hints(e)
 	return e
+}
+
+// RefreshAnalysis recomputes the detail-page professional metrics from e.Company,
+// e.Valuation and e.FX without altering screening stage, score or snapshot identity.
+func RefreshAnalysis(e *Evaluation) {
+	if e == nil || len(e.Years) == 0 {
+		return
+	}
+	fx := e.FX
+	if e.Currency == "USD" {
+		fx = 1.0
+	}
+	e.Analysis = analyze(&e.Company, e.Valuation, fx)
+	if e.Valuation == nil && e.Quote != nil && e.Quote.Cap > 0 && fx > 0 {
+		e.Analysis.ZScore = altman(e.Company.Latest(), e.Quote.Cap*fx)
+	}
+	if e.Stage == 0 && e.Analysis.Value != nil {
+		e.Analysis.Value.Median = nil
+	}
 }
 
 func stage(checks []Check, hasMarket bool) int {
@@ -199,19 +385,21 @@ func quality(c *model.Company, r config.Quality, now time.Time) (*Quality, []Che
 	q := &Quality{Years: len(c.Years)}
 	var fcfM, gm, opm, roic []float64
 	for _, y := range ys {
-		if *y.FCF > 0 {
+		if y.FCF != nil && *y.FCF > 0 {
 			q.FCFPositive5++
 		}
 		if y.Revenue == nil || *y.Revenue <= 0 {
 			continue
 		}
-		fcfM = append(fcfM, *y.FCF / *y.Revenue)
+		if y.FCF != nil {
+			fcfM = append(fcfM, *y.FCF / *y.Revenue)
+		}
 		if y.GrossProfit != nil {
 			gm = append(gm, *y.GrossProfit / *y.Revenue)
 		}
 		if y.OpIncome != nil {
 			opm = append(opm, *y.OpIncome / *y.Revenue)
-			if y.Equity != nil {
+			if y.Equity != nil && y.Cash != nil && y.Debt != nil {
 				if ic := *y.Equity + *y.Debt - *y.Cash; ic > 0 {
 					roic = append(roic, *y.OpIncome*(1-taxRate)/ic)
 				}
@@ -222,14 +410,16 @@ func quality(c *model.Company, r config.Quality, now time.Time) (*Quality, []Che
 	q.GrossMarginStd, q.OpMarginStd = stdev(gm), stdev(opm)
 
 	first, last := ys[0], ys[len(ys)-1]
-	if first.Revenue != nil && last.Revenue != nil && *first.Revenue > 0 && *last.Revenue > 0 && len(ys) > 1 {
-		q.RevenueCAGR = model.F(math.Pow(*last.Revenue / *first.Revenue, 1/float64(len(ys)-1)) - 1)
-	}
+	q.RevenueCAGR = cagr(first.Revenue, last.Revenue, first.End, last.End)
 	bs := c.Latest() // balance sheet as of the latest filing (10-Q when available)
-	netDebt := *bs.Debt - *bs.Cash
-	q.NetCash = netDebt <= 0
-	if avg := meanFCF(c.Recent()); avg > 0 {
-		q.NetDebtToFCF = model.F(netDebt / avg)
+	if bs.Debt != nil && bs.Cash != nil {
+		netDebt := *bs.Debt - *bs.Cash
+		q.NetCash = netDebt <= 0
+		if avg := meanFCF(c.Recent()); avg > 0 {
+			q.NetDebtToFCF = model.F(netDebt / avg)
+		}
+	} else if floor := netCashFloor(bs); floor != nil {
+		q.NetCash, q.NetCashFloor = true, floor
 	}
 	if first.Shares != nil && last.Shares != nil && *first.Shares > 0 {
 		// Unrestated pre-split counts show up as huge jumps; treat those as unknown.
@@ -246,11 +436,11 @@ func quality(c *model.Company, r config.Quality, now time.Time) (*Quality, []Che
 		{1, "年报数据年数", q.Years >= r.MinYears, fmt.Sprintf("%d 年", q.Years), fmt.Sprintf("≥ %d", r.MinYears), false, false},
 		{1, "数据新鲜度", end.After(stale), latestLabel(c), fmt.Sprintf("近 %d 个月内", r.MaxStaleMonths), false, false},
 		{1, "近5年FCF为正", q.FCFPositive5 >= r.MinFCFPositive5, fmt.Sprintf("%d/%d 年", q.FCFPositive5, len(ys)), fmt.Sprintf("≥ %d 年", r.MinFCFPositive5), q.FCFPositive5 == r.MinFCFPositive5, false},
-		{1, "FCF利润率(中位)", atLeast(q.FCFMargin, r.MinFCFMargin), pct(q.FCFMargin), "≥ " + pct(&r.MinFCFMargin), near(q.FCFMargin, r.MinFCFMargin, true), false},
-		{1, "营业利润率(中位)", q.OpMargin == nil || *q.OpMargin >= r.MinOpMargin, pctOr(q.OpMargin, "未披露(不判)"), "≥ " + pct(&r.MinOpMargin), near(q.OpMargin, r.MinOpMargin, true), false},
-		{1, "收入5年复合增速", q.RevenueCAGR == nil || *q.RevenueCAGR >= r.MinRevenueCAGR, pctOr(q.RevenueCAGR, "未知(不判)"), "≥ " + pct(&r.MinRevenueCAGR), near(q.RevenueCAGR, r.MinRevenueCAGR, true), false},
-		{1, "净债务/平均FCF", q.NetCash || (q.NetDebtToFCF != nil && *q.NetDebtToFCF <= r.MaxNetDebtToFCF), netDebtText(q), fmt.Sprintf("≤ %.1fx", r.MaxNetDebtToFCF), !q.NetCash && near(q.NetDebtToFCF, r.MaxNetDebtToFCF, false), false},
-		{1, "质量分", q.Score >= r.MinScore, scoreText(q.Score, r.MinScore), fmt.Sprintf("≥ %.0f", r.MinScore), near(&q.Score, r.MinScore, true), false},
+		{1, "FCF利润率(中位)", atLeast(q.FCFMargin, r.MinFCFMargin), pctAgainst(q.FCFMargin, r.MinFCFMargin, "—"), "≥ " + pctLimit(r.MinFCFMargin), near(q.FCFMargin, r.MinFCFMargin, true), false},
+		{1, "营业利润率(中位)", q.OpMargin == nil || atLeast(q.OpMargin, r.MinOpMargin), pctAgainst(q.OpMargin, r.MinOpMargin, "未披露(不判)"), "≥ " + pctLimit(r.MinOpMargin), near(q.OpMargin, r.MinOpMargin, true), false},
+		{1, "收入5年复合增速", q.RevenueCAGR == nil || atLeast(q.RevenueCAGR, r.MinRevenueCAGR), pctAgainst(q.RevenueCAGR, r.MinRevenueCAGR, "未知(不判)"), "≥ " + pctLimit(r.MinRevenueCAGR), near(q.RevenueCAGR, r.MinRevenueCAGR, true), false},
+		{1, "净债务/平均FCF", q.NetCash || atMost(q.NetDebtToFCF, r.MaxNetDebtToFCF), netDebtText(q, bs), fmt.Sprintf("≤ %gx", r.MaxNetDebtToFCF), !q.NetCash && near(q.NetDebtToFCF, r.MaxNetDebtToFCF, false), false},
+		{1, "质量分", atLeast(&q.Score, r.MinScore), scoreText(q.Score, r.MinScore), fmt.Sprintf("≥ %g", r.MinScore), near(&q.Score, r.MinScore, true), false},
 	}
 	checks = append(checks, trendChecks(c, q)...)
 	return q, append(checks, weedChecks(q)...)
@@ -360,7 +550,7 @@ func trendChecks(c *model.Company, q *Quality) []Check {
 			Rule:  fmt.Sprintf("跌幅 ≤ %.0fpp（预警，不淘汰）", drop*100), Warn: d < -drop})
 	}
 	margin("毛利率", last.GrossProfit, q.GrossMargin, grossMarginDrop)
-	if g := latestGrowth(r); g != nil && q.RevenueCAGR != nil && *q.RevenueCAGR >= minCAGRForSlow {
+	if g := latestGrowth(c); g != nil && q.RevenueCAGR != nil && *q.RevenueCAGR >= minCAGRForSlow {
 		out = append(out, Check{Layer: 1, Name: "趋势：最近一年收入增速 vs 5 年年均", Pass: true,
 			Value: fmt.Sprintf("%.1f%% → %.1f%%", *q.RevenueCAGR*100, *g*100),
 			Rule:  fmt.Sprintf("≥ 年均的 %.0f%%（预警，不淘汰）", revenueSlowdown*100), Warn: *g < *q.RevenueCAGR*revenueSlowdown})
@@ -370,13 +560,51 @@ func trendChecks(c *model.Company, q *Quality) []Check {
 	return out
 }
 
-// latestGrowth: revenue growth of the latest 12-month period over the one before it.
-func latestGrowth(r []model.Year) *float64 {
-	n := len(r)
-	if n < 2 || r[n-1].Revenue == nil || r[n-2].Revenue == nil || *r[n-2].Revenue <= 0 {
+// Use comparable fiscal dates even when a feed has skipped a year or contains a single TTM.
+func priorFiscalYear(c *model.Company, y model.Year) *model.Year {
+	end, err := time.Parse(time.DateOnly, y.End)
+	if err != nil {
 		return nil
 	}
-	return model.F(*r[n-1].Revenue / *r[n-2].Revenue - 1)
+	target := end.AddDate(-1, 0, 0)
+	from, to := target.AddDate(0, 0, -10).Format(time.DateOnly), target.AddDate(0, 0, 10).Format(time.DateOnly)
+	find := func(ys []model.Year) *model.Year {
+		for i := len(ys) - 1; i >= 0; i-- {
+			if ys[i].End >= from && ys[i].End <= to {
+				return &ys[i]
+			}
+		}
+		return nil
+	}
+	if y.TTM {
+		if prior := find(c.TTM); prior != nil {
+			return prior
+		}
+	}
+	return find(c.Years)
+}
+
+func revenueGrowth(y, prior *model.Year) *float64 {
+	base := y.PriorRevenue
+	if base == nil && prior != nil {
+		base = prior.Revenue
+	}
+	return sub(div(y.Revenue, positive(base)), model.F(1))
+}
+
+func latestGrowth(c *model.Company) *float64 {
+	y := c.Latest()
+	return revenueGrowth(&y, priorFiscalYear(c, y))
+}
+
+func cagr(first, last *float64, start, end string) *float64 {
+	a, errA := time.Parse(time.DateOnly, start)
+	b, errB := time.Parse(time.DateOnly, end)
+	if errA != nil || errB != nil || !b.After(a) || positive(first) == nil || positive(last) == nil {
+		return nil
+	}
+	years := b.Sub(a).Hours() / (24 * 365.2425)
+	return model.F(math.Pow(*last / *first, 1/years) - 1)
 }
 
 // qualityScore (0-100). ROIC and gross-margin level/stability stand in for a moat:
@@ -406,26 +634,58 @@ func qualityScore(q *Quality) float64 {
 	return s
 }
 
+func ownerFCF(y model.Year) *float64 {
+	if y.OCF == nil || y.Capex == nil || y.CapexImputed || y.SBC == nil {
+		return nil
+	}
+	return model.F(*y.OCF - *y.Capex - *y.SBC)
+}
+
+// Interest-bearing debt is bounded above by total liabilities on the same
+// consolidated balance sheet. This proves the sign, never an exact debt or ratio.
+func netCashFloor(y model.Year) *float64 {
+	if y.Debt != nil || y.Cash == nil || y.Liabilities == nil || y.CashIncludesRestricted {
+		return nil
+	}
+	cash, total := *y.Cash, *y.Liabilities
+	if !(cash > 0 && total >= 0 && cash >= total) || math.IsInf(cash, 0) ||
+		y.Assets != nil && *y.Assets < cash || y.CurLiab != nil && *y.CurLiab > total ||
+		y.ShortInvestments != nil && (*y.ShortInvestments < 0 || *y.ShortInvestments > cash) {
+		return nil
+	}
+	return model.F(cash - total)
+}
+
 // ---------- Valuation history ----------
 
 func valuation(c *model.Company, m *Market, r config.Convexity, now time.Time) (*Valuation, []string) {
 	ch := m.Chart
-	if ch == nil || len(ch.Bars) < 24 {
-		return nil, []string{"价格历史不足，无法估值"}
+	if ch == nil || ch.Price <= 0 {
+		return nil, []string{"缺少有效价格"}
 	}
-	if c.Currency != "USD" && len(m.FX) == 0 {
+	if len(ch.Bars) < 24 {
+		return nil, []string{"历史行情不足 24 个月，无法估值"}
+	}
+	if c.Currency != "USD" && len(m.FX) == 0 && m.FXSpot <= 0 {
 		return nil, []string{"缺少 " + c.Currency + " 汇率，无法估值"}
 	}
 	var notes []string
-	v := &Valuation{Price: ch.Price}
+	v := &Valuation{Price: ch.Price, TroughMultiple: r.TroughMultiple, MaxTargetMultiple: r.MaxTargetMultiple}
+	if v.TroughMultiple <= 0 { // configurations predating the adjustable stress multiple
+		v.TroughMultiple = config.Default().Convexity.TroughMultiple
+	}
 
 	if cap := m.MarketCaps.Latest; cap != nil {
 		v.MarketCapUSD = cap.Value * ch.Price / priceAt(ch.Bars, cap.AsOf)
+	} else if count, basis := adsCount(c, ch, ch.PriceDate); count > 0 {
+		v.MarketCapUSD, v.MarketCapEstimated, v.MarketCapBasis = ch.Price*count, true, basis
+		notes = append(notes, "市值按 "+basis+" 估算，股本或换股比例变化可能影响结果。")
 	} else if last := c.Years[len(c.Years)-1]; c.Currency == "USD" && last.Shares != nil {
 		v.MarketCapUSD, v.MarketCapEstimated = ch.Price**last.Shares, true
+		v.MarketCapBasis = "股价 × SEC 稀释股数"
 		notes = append(notes, "市值为 价格×SEC稀释股数 估算")
 	} else {
-		return nil, []string{"无市值数据（ADR 需要 Yahoo 市值），无法估值"}
+		return nil, []string{"已有股价，市值和美股对应股数待核验"}
 	}
 
 	// The P/FCF history converts each year's FCF at that year's rate (the price then was in
@@ -434,114 +694,184 @@ func valuation(c *model.Company, m *Market, r config.Convexity, now time.Time) (
 	if c.Currency != "USD" {
 		spot = spotFX(m, c.Latest().End)
 	}
-	fcfUSD := make([]float64, len(c.Years))
-	for i, y := range c.Years {
-		fcfUSD[i] = *y.FCF / fxAt(m.FX, y.End)
+	if v.MarketCapUSD <= 0 || math.IsInf(v.MarketCapUSD, 0) || math.IsNaN(v.MarketCapUSD) || spot <= 0 {
+		return nil, []string{"市值或汇率无效，无法估值"}
 	}
-	// FCF for a fiscal year is only known after the report; ~100 days covers 10-K and most 20-F filers.
-	normFrom := func(xs []float64, date string) (float64, bool) {
-		var avail []float64
-		for i, y := range c.Years {
-			if addDays(y.End, 100) <= date {
-				avail = append(avail, xs[i])
-			}
+	recent := c.Recent()
+	for _, y := range recent {
+		if y.FCF == nil {
+			return nil, []string{"近期自由现金流缺失，无法估值"}
 		}
-		if len(avail) < 2 {
-			return 0, false
-		}
-		return mean(avail[max(0, len(avail)-3):]), true
 	}
-	normAt := func(date string) (float64, bool) { return normFrom(fcfUSD, date) }
-	fcfLocal := make([]float64, len(c.Years))
-	for i, y := range c.Years {
-		fcfLocal[i] = *y.FCF
+	latestYear := recent[len(recent)-1]
+	normLocal, cut := conservativeFCF(meanFCF(recent), *latestYear.FCF)
+	v.AnchorCut = cut
+	years := cashYears(c, m.FX)
+	if len(c.CashHistory) == 0 {
+		notes = append(notes, "旧快照缺少 SEC 披露日期，历史估值按财年结束后 100 天估算。更新财报后可按实际披露日期计算。")
 	}
-
-	today := now.Format(time.DateOnly)
 	cutoff5y := now.AddDate(-5, 0, 0).Format(time.DateOnly)
 	v.High5y = ch.Price
-	highDate := today
-	var history []float64
-	reportedMonths := 0
+	highFCF := normLocal
+	history := make([]float64, 0, len(ch.Bars))
+	ownerHistory := make([]float64, 0, len(ch.Bars))
+	v.Series = make([]Point, 0, len(ch.Bars))
+	reportedMonths, estimatedMonths := 0, 0
 	for i, b := range ch.Bars {
+		if !lastInMonth(ch.Bars, i) {
+			continue
+		}
+		if i == len(ch.Bars)-1 {
+			v.Series = append(v.Series, Point{Date: b.Date, Price: ch.Price})
+			break
+		}
+		month := b.Date[:7]
+		basis := historicalBasis(years, month)
 		if b.Date >= cutoff5y && b.Close > v.High5y {
-			v.High5y, highDate = b.Close, b.Date
+			v.High5y, highFCF = b.Close, basis.local
 		}
 		p := Point{Date: b.Date, Price: b.Close}
-		if norm, ok := normAt(monthEnd(b.Date)); ok && norm > 0 {
-			cap := v.MarketCapUSD * b.Close / ch.Price
-			completed := i < len(ch.Bars)-1 // the final point follows today's valuation
-			if completed && len(b.Date) >= 7 {
-				if reported := m.MarketCaps.ByMonth[b.Date[:7]]; reported > 0 {
-					cap = reported
-					p.ReportedCapUSD = reported
-					reportedMonths++
-				}
+		if basis.usd > 0 {
+			if basis.imputed {
+				estimatedMonths++
 			}
-			p.Multiple = model.F(cap / norm)
-			if completed {
-				history = append(history, *p.Multiple)
+			cap := v.MarketCapUSD * b.Close / ch.Price
+			if reported := m.MarketCaps.ByMonth[month]; reported > 0 {
+				cap = reported
+				p.ReportedCapUSD = reported
+				reportedMonths++
+			}
+			p.Multiple = model.F(cap / basis.usd)
+			history = append(history, *p.Multiple)
+			if basis.ownerUSD > 0 {
+				p.OwnerMultiple = model.F(cap / basis.ownerUSD)
+				ownerHistory = append(ownerHistory, *p.OwnerMultiple)
 			}
 		}
 		v.Series = append(v.Series, p)
 	}
+	if len(ownerHistory) >= minHistoryMonths {
+		slices.Sort(ownerHistory)
+		v.OwnerMedian = model.F(quantile(ownerHistory, 0.5))
+	}
 	v.Drawdown = ch.Price/v.High5y - 1
 	v.HistoryMonths = len(history)
-	if v.HistoryMonths > reportedMonths {
-		notes = append(notes, fmt.Sprintf("历史 P/FCF：%d 个月采用 Yahoo 月末市值，%d 个月按当前市值与拆股复权股价倒推。倒推月份可能受回购、增发或 ADR 换股比例变化影响。",
-			reportedMonths, v.HistoryMonths-reportedMonths))
+	if estimatedMonths > 0 {
+		notes = append(notes, fmt.Sprintf("历史 P/FCF 共 %d 个月，其中 %d 个月包含估算的资本开支。", len(history), estimatedMonths))
 	}
-
-	normLocal, ok := normFrom(fcfLocal, today)
-	if len(c.TTM) > 0 {
-		// Today's normalized FCF: the three most recent non-overlapping 12-month periods —
-		// three TTM periods from 10-Qs, or a Yahoo-derived TTM plus the two fiscal years before it.
-		var sum float64
-		rs := c.Recent()
-		for _, y := range rs {
-			sum += *y.FCF
+	if v.HistoryMonths > reportedMonths {
+		notes = append(notes, fmt.Sprintf("历史 P/FCF：%d 个月采用 Yahoo 月末市值，%d 个月按当前市值与拆股复权股价倒推。倒推月份可能受回购、增发或 ADR 换股比例变化影响。", reportedMonths, v.HistoryMonths-reportedMonths))
+	}
+	v.ReserveRate = 0.03
+	if m.Profile != nil {
+		industry := strings.ToLower(m.Profile.Industry + " " + m.Profile.Sector)
+		switch {
+		case strings.Contains(industry, "software"):
+			v.ReserveRate = 0.02
+		case strings.Contains(industry, "retail"), strings.Contains(industry, "manufactur"), strings.Contains(industry, "industrial"):
+			v.ReserveRate = 0.05
 		}
-		normLocal, ok = sum/float64(len(rs)), true
+	}
+	v.CashFactor = 0.5
+	if slices.Contains(r.ReviewedCashAllocators, c.Ticker) && len(c.Years) >= 3 && c.Currency != "CNY" && c.Currency != "HKD" {
+		covered := true
+		for _, year := range lastN(c.Years, 3) {
+			f := ownerFCF(year)
+			if f == nil || *f <= 0 || year.Dividends == nil || year.Buyback == nil || *f < *year.Dividends+*year.Buyback {
+				covered = false
+				break
+			}
+		}
+		if covered {
+			v.CashFactor = 0.8
+		}
+	}
+	if latestYear.CashStress {
+		v.CashFactor = 0
+	}
+	if latestYear.Debt != nil {
+		credit := -*latestYear.Debt
+		if latestYear.Revenue != nil && latestYear.Cash != nil {
+			// Yahoo's CashCashEquivalentsAndShortTermInvestments already excludes RestrictedCash.
+			restricted := orZero(latestYear.RestrictedCash)
+			if latestYear.Source == "yahoo" {
+				restricted = 0
+			}
+			credit += math.Max(0, *latestYear.Cash-v.ReserveRate**latestYear.Revenue-restricted-orZero(latestYear.Minority))
+		}
+		if credit > 0 {
+			credit *= v.CashFactor
+		}
+		v.CashCredit = credit / spot
+	} else if floor := netCashFloor(latestYear); floor != nil && latestYear.Revenue != nil && *latestYear.Revenue > 0 {
+		credit := *floor - v.ReserveRate**latestYear.Revenue - math.Max(0, orZero(latestYear.Minority))
+		v.CashCredit = math.Max(0, credit) * v.CashFactor / spot
+		notes = append(notes, "有息债务未单列，按现金及短投减全部负债计算净现金下限，再扣除营运留存、少数股东权益并折价。")
+	}
+	if f := ownerFCF(latestYear); f != nil && *f > 0 {
+		v.OwnerMultiple = model.F(v.MarketCapUSD * spot / *f)
+		if v.OwnerMedian != nil {
+			n := 0
+			for _, multiple := range ownerHistory {
+				if multiple <= *v.OwnerMultiple {
+					n++
+				}
+			}
+			v.OwnerPercentile = model.F(float64(n) / float64(len(ownerHistory)))
+		}
+	}
+	if len(v.Series) > 0 {
+		v.Series[len(v.Series)-1].OwnerMultiple = v.OwnerMultiple
+	}
+	var trough *float64
+	for _, y := range lastN(c.Years, 3) {
+		f := ownerFCF(y)
+		if f == nil {
+			trough = nil
+			break
+		}
+		if trough == nil || *f < *trough {
+			trough = f
+		}
+	}
+	if trough != nil {
+		if f := ownerFCF(latestYear); f != nil && *f < *trough {
+			trough = f
+		}
+		v.DownsidePrice = model.F(math.Max(0, *trough) * v.TroughMultiple / spot / v.MarketCapUSD * v.Price)
+		v.Downside = model.F(math.Min(0, *v.DownsidePrice/v.Price-1))
 	}
 	norm := normLocal / spot
 	v.Basis = latestLabel(c)
-	if ok {
-		v.NormFCFUSD = norm
-		v.FCFYield = model.F(norm / v.MarketCapUSD)
-		// In the reporting currency, so a currency move doesn't read as a business change.
-		if normHigh, ok := normFrom(fcfLocal, monthEnd(highDate)); ok && normHigh > 0 {
-			v.FCFChangeSinceHigh = model.F(normLocal/normHigh - 1)
+	v.NormFCFUSD = norm
+	v.FCFYield = model.F(norm / v.MarketCapUSD)
+	if highFCF > 0 {
+		v.FCFChangeSinceHigh = model.F(normLocal/highFCF - 1)
+	}
+	if norm > 0 {
+		cur := v.MarketCapUSD / norm
+		v.Multiple = &cur
+		if n := len(v.Series); n > 0 {
+			v.Series[n-1].Multiple = v.Multiple
 		}
-		if norm > 0 && len(history) >= 36 {
-			cur := v.MarketCapUSD / norm
-			sorted := slices.Sorted(slices.Values(history))
-			below := 0
-			for _, h := range sorted {
-				if h <= cur {
-					below++
-				}
-			}
-			med, p10 := quantile(sorted, 0.5), quantile(sorted, 0.1)
-			// Upside: re-rate to the historical median, capped. Downside: the multiple stays at
-			// the lower of today and the 10th percentile while FCF also drops by the shock.
-			target := math.Min(med, r.MaxTargetMultiple)
+		if len(history) >= minHistoryMonths {
+			slices.Sort(history)
+			med, p10 := quantile(history, 0.5), quantile(history, 0.1)
+			target := math.Min(med, v.MaxTargetMultiple)
 			up := target/cur - 1
-			down := math.Min(p10, cur)*(1-r.FCFShock)/cur - 1
-			v.Multiple, v.Median, v.P10, v.Target = &cur, &med, &p10, &target
-			v.Percentile = model.F(float64(below) / float64(len(sorted)))
-			v.Upside, v.Downside = &up, &down
-			v.Convexity = model.F(math.Max(0, up) / -down)
-			if n := len(v.Series); n > 0 {
-				v.Series[n-1].Multiple = model.F(cur) // the current month uses today's (TTM) basis
+			v.Median, v.P10, v.Target = &med, &p10, &target
+			v.Percentile = v.PercentileAtPrice(v.Price)
+			v.Upside = &up
+			if v.Downside != nil && *v.Downside < -thresholdEpsilon {
+				v.Convexity = model.F(math.Max(0, up) / -*v.Downside)
 			}
-		} else if norm > 0 {
+		} else {
 			notes = append(notes, fmt.Sprintf("估值历史仅 %d 个月（需 ≥36），无法计算分位与凸性", len(history)))
 		}
 	}
 
 	// "Recent" = the latest three 12-month periods (TTM when a 10-Q is out); "prior" = the
 	// fiscal years that end before the earliest recent period begins.
-	recent := c.Recent()
 	before := addDays(recent[0].End, -355)
 	var older []model.Year
 	for _, y := range c.Years {
@@ -573,7 +903,16 @@ func valuation(c *model.Company, m *Market, r config.Convexity, now time.Time) (
 
 // ---------- Layer 2: dislocation ----------
 
-func dislocation(e *Evaluation, m *Market, r config.Dislocation) []Check {
+func marketCapCheck(value, limit float64) Check {
+	return Check{2, "市值", atLeast(&value, limit), money(value), "≥ " + moneyLimit(limit), near(&value, limit, true), false}
+}
+
+func drawdownCheck(value, limit float64) Check {
+	return Check{2, "较5年高点回撤", atMost(&value, limit), pctAgainst(&value, limit, "—"),
+		"≤ " + pctLimit(limit), near(&value, limit, false), false}
+}
+
+func dislocation(e *Evaluation, m *Market, r config.Dislocation, valuationNotes []string) []Check {
 	v := e.Valuation
 	sectorOK := !slices.Contains(r.ExcludeSectors, e.Sector)
 	if m.Profile != nil && m.Profile.QuoteType != "" && m.Profile.QuoteType != "EQUITY" {
@@ -581,17 +920,32 @@ func dislocation(e *Evaluation, m *Market, r config.Dislocation) []Check {
 	}
 	checks := []Check{{2, "行业适用", sectorOK, orText(e.Sector, "未知"), "非金融/地产", false, false}}
 	if v == nil {
-		return append(checks, Check{2, "估值数据", false, "缺失", "需要价格与市值", false, false})
+		if e.Latest().DataIssue != "" {
+			if q := e.Quote; q != nil {
+				if q.Cap > 0 {
+					checks = append(checks, marketCapCheck(q.Cap, r.MinMarketCapUSD))
+				}
+				if q.Drawdown != nil {
+					checks = append(checks, drawdownCheck(*q.Drawdown, r.MaxDrawdown))
+				}
+			}
+			return append(checks, Check{2, "FCF 估值", false, "待补全 CapEx", "需要可核验的连续四季资本开支", false, false})
+		}
+		reason := "估值条件不完整"
+		if len(valuationNotes) > 0 {
+			reason = valuationNotes[0]
+		}
+		return append(checks, Check{2, "估值数据", false, reason, "需要可核验的股价、市值、汇率与现金流", false, false})
 	}
-	fcfRet := v.FCFRetention == nil || *v.FCFRetention >= r.MinFCFRetention
+	fcfRet := v.FCFRetention == nil || atLeast(v.FCFRetention, r.MinFCFRetention)
 	return append(checks,
-		Check{2, "市值", v.MarketCapUSD >= r.MinMarketCapUSD, money(v.MarketCapUSD), "≥ " + money(r.MinMarketCapUSD), near(&v.MarketCapUSD, r.MinMarketCapUSD, true), false},
-		Check{2, "较5年高点回撤", v.Drawdown <= r.MaxDrawdown, pct(&v.Drawdown), "≤ " + pct(&r.MaxDrawdown), near(&v.Drawdown, r.MaxDrawdown, false), false},
-		Check{2, "P/FCF 历史分位", atMost(v.Percentile, r.MaxPercentile), pctOr(v.Percentile, "历史不足"), "≤ " + pct(&r.MaxPercentile), near(v.Percentile, r.MaxPercentile, false), false},
-		Check{2, "正常化FCF收益率", atLeast(v.FCFYield, r.MinFCFYield), pct(v.FCFYield), "≥ " + pct(&r.MinFCFYield), near(v.FCFYield, r.MinFCFYield, true), false},
-		Check{2, "基本面未坏: FCF", fcfRet, pctOr(v.FCFRetention, "无可比(不判)"), "近3年均值 ≥ 之前的 " + pct(&r.MinFCFRetention), nearIn(v.FCFRetention, r.MinFCFRetention, 1-r.MinFCFRetention, true), false},
-		Check{2, "基本面未坏: 最新年FCF", atLeast(v.LatestFCFvsAvg, r.MinLatestFCF), pct(v.LatestFCFvsAvg), "≥ 近3年均值的 " + pct(&r.MinLatestFCF), near(v.LatestFCFvsAvg, r.MinLatestFCF, true), false},
-		Check{2, "基本面未坏: 收入", atLeast(v.RevenueRetention, r.MinRevenueRetain), pct(v.RevenueRetention), "最新 ≥ 近3年最高的 " + pct(&r.MinRevenueRetain), nearIn(v.RevenueRetention, r.MinRevenueRetain, 1-r.MinRevenueRetain, true), false},
+		marketCapCheck(v.MarketCapUSD, r.MinMarketCapUSD),
+		drawdownCheck(v.Drawdown, r.MaxDrawdown),
+		Check{2, "P/FCF 历史分位", atMost(v.Percentile, r.MaxPercentile), pctAgainst(v.Percentile, r.MaxPercentile, "无有效分位"), "≤ " + pctLimit(r.MaxPercentile), near(v.Percentile, r.MaxPercentile, false), false},
+		Check{2, "正常化FCF收益率", atLeast(v.FCFYield, r.MinFCFYield), pctAgainst(v.FCFYield, r.MinFCFYield, "—"), "≥ " + pctLimit(r.MinFCFYield), near(v.FCFYield, r.MinFCFYield, true), false},
+		Check{2, "基本面未坏: FCF", fcfRet, pctAgainst(v.FCFRetention, r.MinFCFRetention, "无可比(不判)"), "近3年均值 ≥ 之前的 " + pctLimit(r.MinFCFRetention), nearIn(v.FCFRetention, r.MinFCFRetention, math.Abs(1-r.MinFCFRetention), true), false},
+		Check{2, "基本面未坏: 最新年FCF", atLeast(v.LatestFCFvsAvg, r.MinLatestFCF), pctAgainst(v.LatestFCFvsAvg, r.MinLatestFCF, "—"), "≥ 近3年均值的 " + pctLimit(r.MinLatestFCF), near(v.LatestFCFvsAvg, r.MinLatestFCF, true), false},
+		Check{2, "基本面未坏: 收入", atLeast(v.RevenueRetention, r.MinRevenueRetain), pctAgainst(v.RevenueRetention, r.MinRevenueRetain, "—"), "最新 ≥ 近3年最高的 " + pctLimit(r.MinRevenueRetain), nearIn(v.RevenueRetention, r.MinRevenueRetain, 1-r.MinRevenueRetain, true), false},
 	)
 }
 
@@ -599,12 +953,26 @@ func dislocation(e *Evaluation, m *Market, r config.Dislocation) []Check {
 
 func convexity(v *Valuation, r config.Convexity) []Check {
 	if v == nil || v.Convexity == nil {
-		return []Check{{3, "凸性", false, "无法计算", "需要 ≥36 个月估值历史", false, false}}
+		reason := "缺少有效估值"
+		switch {
+		case v == nil:
+		case v.Multiple == nil:
+			reason = "常态 FCF 非正或缺失"
+		case v.HistoryMonths < minHistoryMonths:
+			reason = fmt.Sprintf("有效历史仅 %d 个月", v.HistoryMonths)
+		case v.Upside == nil:
+			reason = "未通过 L1"
+		case v.Downside == nil:
+			reason = "缺少可核验的股东现金流"
+		default:
+			reason = "压力价不低于现价，无法计算赔率"
+		}
+		return []Check{{3, "凸性", false, reason, "需通过 L1、至少 36 个月历史倍数及可量化的低谷股东现金流下行", false, false}}
 	}
 	return []Check{
-		{3, "上行空间(估值修复)", *v.Upside >= r.MinUpside, fmt.Sprintf("%s（%.1fx → %.1fx P/FCF）", pct(v.Upside), *v.Multiple, *v.Target), "≥ " + pct(&r.MinUpside), near(v.Upside, r.MinUpside, true), false},
-		{3, "下行风险(估值不修复且FCF再跌)", *v.Downside >= r.MaxDownside, pct(v.Downside), "≥ " + pct(&r.MaxDownside), near(v.Downside, r.MaxDownside, true), false},
-		{3, "凸性(上行÷下行)", *v.Convexity >= r.MinRatio, fmt.Sprintf("%.1fx", *v.Convexity), fmt.Sprintf("≥ %.1fx", r.MinRatio), near(v.Convexity, r.MinRatio, true), false},
+		{3, "上行空间(估值修复)", atLeast(v.Upside, r.MinUpside), fmt.Sprintf("%s（%.1fx → %.1fx P/FCF）", pctAgainst(v.Upside, r.MinUpside, "—"), *v.Multiple, *v.Target), "≥ " + pctLimit(r.MinUpside), near(v.Upside, r.MinUpside, true), false},
+		{3, "下行风险(低谷股东FCF)", atLeast(v.Downside, r.MaxDownside), pctAgainst(v.Downside, r.MaxDownside, "—"), fmt.Sprintf("≥ %s（低谷股东 FCF × %g）", pctLimit(r.MaxDownside), v.TroughMultiple), near(v.Downside, r.MaxDownside, true), false},
+		{3, "凸性(上行÷下行)", atLeast(v.Convexity, r.MinRatio), fmt.Sprintf("%.1fx", *v.Convexity), fmt.Sprintf("≥ %gx", r.MinRatio), near(v.Convexity, r.MinRatio, true), false},
 	}
 }
 
@@ -623,34 +991,29 @@ func hints(e *Evaluation) []Hint {
 	default:
 		h = append(h, Hint{"external", "非美元财报（" + e.Currency + "）：股价可能叠加本国宏观情绪与汇率波动折价"})
 	}
-	ys := e.Company.Recent()
-	if len(e.TTM) < 2 {
-		ys = e.Years
+	growth := latestGrowth(&e.Company)
+	if growth != nil && *growth < -0.05 {
+		drop := -*growth
+		h = append(h, Hint{"internal", "近 12 个月营收同比萎缩 " + pct(&drop)})
 	}
-	if n := len(ys); n >= 2 && ys[n-1].Revenue != nil && ys[n-2].Revenue != nil && *ys[n-2].Revenue > 0 {
-		if g := *ys[n-1].Revenue / *ys[n-2].Revenue - 1; g < -0.05 {
-			drop := -g
-			h = append(h, Hint{"internal", "近 12 个月营收同比萎缩 " + pct(&drop)})
-		}
-	}
-	last := ys[len(ys)-1]
-	if last := e.Company.Latest(); e.Quality.OpMargin != nil && last.OpIncome != nil && last.Revenue != nil && *last.Revenue > 0 {
+	last := e.Company.Latest()
+	if e.Quality.OpMargin != nil && last.OpIncome != nil && last.Revenue != nil && *last.Revenue > 0 {
 		if cur := *last.OpIncome / *last.Revenue; cur-*e.Quality.OpMargin < -opMarginDrop {
 			h = append(h, Hint{"internal", fmt.Sprintf("近期营业利润率降至 %.1f%%，较 5 年中位 %.1f%% 下滑 %.1f 个百分点",
 				cur*100, *e.Quality.OpMargin*100, -(cur-*e.Quality.OpMargin)*100)})
 		}
 	}
 	// Margins against the 5-year median use the latest 12 months, as the L1 trend checks do.
-	if last := e.Company.Latest(); e.Quality.GrossMargin != nil && last.GrossProfit != nil && last.Revenue != nil && *last.Revenue > 0 {
+	if e.Quality.GrossMargin != nil && last.GrossProfit != nil && last.Revenue != nil && *last.Revenue > 0 {
 		if cur := *last.GrossProfit / *last.Revenue; cur-*e.Quality.GrossMargin < -grossMarginDrop {
 			h = append(h, Hint{"internal", fmt.Sprintf("近期毛利率降至 %.1f%%，较 5 年中位 %.1f%% 下滑 %.1f 个百分点",
 				cur*100, *e.Quality.GrossMargin*100, -(cur-*e.Quality.GrossMargin)*100)})
 		}
 	}
-	if g, cagr := latestGrowth(e.Company.Recent()), e.Quality.RevenueCAGR; g != nil && cagr != nil && *cagr >= minCAGRForSlow && *g < *cagr*revenueSlowdown && *g >= -0.05 { // a decline has its own hint above
+	if g, cagr := growth, e.Quality.RevenueCAGR; g != nil && cagr != nil && *cagr >= minCAGRForSlow && *g < *cagr*revenueSlowdown && *g >= -0.05 { // a decline has its own hint above
 		h = append(h, Hint{"internal", fmt.Sprintf("收入增速明显换挡：从 5 年年均 %.1f%% 放缓至近期 %.1f%%", *cagr*100, *g*100)})
 	}
-	if *last.FCF < 0 {
+	if last.FCF != nil && *last.FCF < 0 {
 		h = append(h, Hint{"internal", "近 12 个月自由现金流转负，造血失速"})
 	} else if v := e.Valuation; v != nil && v.LatestFCFvsAvg != nil && *v.LatestFCFvsAvg < 0.7 {
 		h = append(h, Hint{"internal", fmt.Sprintf("近期自由现金流缩水至近 3 年均值的 %s", pct(v.LatestFCFvsAvg))})
@@ -702,6 +1065,9 @@ func lastN(ys []model.Year, n int) []model.Year { return ys[max(0, len(ys)-n):] 
 func meanFCF(ys []model.Year) float64 {
 	xs := make([]float64, len(ys))
 	for i, y := range ys {
+		if y.FCF == nil {
+			return 0
+		}
 		xs[i] = *y.FCF
 	}
 	return mean(xs)
@@ -757,8 +1123,12 @@ func valueOr(p *float64, f func(float64) float64, fallback float64) float64 {
 	return f(*p)
 }
 
-func atLeast(p *float64, min float64) bool { return p != nil && *p >= min }
-func atMost(p *float64, max float64) bool  { return p != nil && *p <= max }
+// Ratios such as 80/100 - 1 can land a few ULPs above an inclusive -20%
+// limit. Compare unrounded values, allowing only floating-point noise.
+const thresholdEpsilon = 1e-12
+
+func atLeast(p *float64, min float64) bool { return p != nil && *p >= min-thresholdEpsilon }
+func atMost(p *float64, max float64) bool  { return p != nil && *p <= max+thresholdEpsilon }
 
 // spotFX: the rate for today's valuation – Yahoo's latest quote, else the latest monthly close,
 // else (no history) the average around the latest period.
@@ -773,9 +1143,7 @@ func spotFX(m *Market, end string) float64 {
 }
 
 func fxAt(fx []yahoo.Bar, end string) float64 {
-	if len(fx) == 0 {
-		return 1
-	}
+
 	from := addDays(end, -365)
 	var xs []float64
 	for _, b := range fx {
@@ -783,8 +1151,8 @@ func fxAt(fx []yahoo.Bar, end string) float64 {
 			xs = append(xs, b.Close)
 		}
 	}
-	if len(xs) == 0 { // older than the FX history: use the earliest rate
-		return fx[0].Close
+	if len(xs) == 0 { // No exchange rate known for this fiscal year.
+		return 0
 	}
 	return mean(xs)
 }
@@ -804,11 +1172,6 @@ func addDays(date string, days int) string {
 	return t.AddDate(0, 0, days).Format(time.DateOnly)
 }
 
-func monthEnd(monthStart string) string {
-	t, _ := time.Parse(time.DateOnly, monthStart)
-	return t.AddDate(0, 1, -1).Format(time.DateOnly)
-}
-
 func pct(p *float64) string { return pctOr(p, "—") }
 
 func pctOr(p *float64, missing string) string {
@@ -818,20 +1181,63 @@ func pctOr(p *float64, missing string) string {
 	return fmt.Sprintf("%.1f%%", *p*100)
 }
 
-func money(v float64) string {
+// Keep ordinary limits as compact as before, preserving finer administrator
+// settings and distinguishing values that would otherwise round to the limit.
+func pctLimit(v float64) string {
+	if math.Abs(v*1000-math.Round(v*1000)) < thresholdEpsilon {
+		return pct(&v)
+	}
+	return fmt.Sprintf("%.12g%%", v*100)
+}
+
+func pctAgainst(v *float64, limit float64, missing string) string {
+	if v != nil && math.Abs(*v-limit) < 0.0005 {
+		return pctLimit(*v)
+	}
+	return pctOr(v, missing)
+}
+
+func compactUSD(v float64) (float64, string) {
 	switch {
 	case v >= 1e12:
-		return fmt.Sprintf("$%.2fT", v/1e12)
+		return v / 1e12, "T"
 	case v >= 1e9:
-		return fmt.Sprintf("$%.1fB", v/1e9)
+		return v / 1e9, "B"
+	case v >= 1e6:
+		return v / 1e6, "M"
 	default:
-		return fmt.Sprintf("$%.0fM", v/1e6)
+		return v, ""
 	}
 }
 
-func netDebtText(q *Quality) string {
+func moneyLimit(v float64) string {
+	value, suffix := compactUSD(v)
+	return fmt.Sprintf("$%.12g%s", value, suffix)
+}
+
+func money(v float64) string {
+	value, suffix := compactUSD(v)
+	return fmt.Sprintf("$%.2f%s", value, suffix)
+}
+
+func netDebtText(q *Quality, bs model.Year) string {
+	if q.NetCashFloor != nil {
+		return "净现金（现金及短投覆盖总负债，有息债务未单列）"
+	}
 	if q.NetCash {
 		return "净现金"
+	}
+	if bs.DataIssue != "" {
+		return "资本开支待核验"
+	}
+	if bs.Cash == nil {
+		return "现金余额未披露"
+	}
+	if bs.Debt == nil {
+		return "有息债务未单列，无法确认净债务"
+	}
+	if bs.FCF == nil {
+		return "现金流数据缺失"
 	}
 	if q.NetDebtToFCF == nil {
 		return "FCF≤0"

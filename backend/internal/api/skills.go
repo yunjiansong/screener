@@ -17,7 +17,11 @@ import (
 
 // Skills: the person's own analysis templates, run over a company's facts only.
 
-func (s *Server) listSkills(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) listSkills(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("templates") == "1" {
+		writeJSON(w, map[string]any{"items": diagnose.BuiltinTemplates()})
+		return
+	}
 	items, err := s.st.Skills()
 	if err != nil {
 		fail(w, err)
@@ -28,7 +32,7 @@ func (s *Server) listSkills(w http.ResponseWriter, _ *http.Request) {
 
 func skillID(w http.ResponseWriter, r *http.Request, name string) (int64, bool) {
 	id, err := strconv.ParseInt(r.PathValue(name), 10, 64)
-	if err != nil || id <= 0 {
+	if err != nil || id == 0 {
 		http.Error(w, "bad id", http.StatusBadRequest)
 		return 0, false
 	}
@@ -131,9 +135,21 @@ func (s *Server) runSkill(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, err := s.st.Skill(id); err != nil {
+	sk, err := diagnose.ResolveSkill(s.st, id)
+	if err != nil {
 		http.NotFound(w, r)
 		return
+	}
+	if sk.Template == "" {
+		http.Error(w, "旧版模板仅供查阅", 409)
+		return
+	}
+	if sk.RequiresL4 {
+		j, _ := s.st.Judgement(cik)
+		if !diagnose.HasL4(j) {
+			http.Error(w, diagnose.L4Required, 422)
+			return
+		}
 	}
 	engine := r.URL.Query().Get("engine")
 	if engine != "" && !diagnose.ValidEngine(engine) {
@@ -161,7 +177,7 @@ func (s *Server) skillPrompt(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if raw := r.URL.Query().Get("skill"); raw != "" {
 		id, perr := strconv.ParseInt(raw, 10, 64)
-		sk, serr := s.st.Skill(id)
+		sk, serr := diagnose.ResolveSkill(s.st, id)
 		if perr != nil || serr != nil {
 			http.NotFound(w, r)
 			return

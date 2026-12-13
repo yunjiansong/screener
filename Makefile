@@ -1,7 +1,7 @@
 # Run everything from the repo root:  make build && make run && make serve
 BIN := backend/bin/screener
 
-.PHONY: build run serve dev test show
+.PHONY: build run serve dev test replay show
 
 build:
 	cd frontend && npm install && npm run build
@@ -21,6 +21,10 @@ dev:
 
 test:
 	cd backend && go vet ./... && go test ./...
+	cd frontend && node --test tests/*.mjs
+
+replay:
+	cd backend && SCREENER_TEST_CACHE="$(CURDIR)/data/cache" go test ./internal/pipeline -run '^TestCachedUniverse$$' -count=1 -v
 
 # make show T=JD
 show:

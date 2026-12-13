@@ -1,19 +1,21 @@
+import { useUnsavedChanges } from "./useUnsavedChanges";
+import { SixK } from "./SixK";
 import { ThemeToggle } from "./theme";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { alertsApi, api, Check, Evaluation, FalsifyRule, Judgement, JudgementInput, NewsItem, Verdict, hintLabel, humanCheckName, money, pct, stanceLabel, verdictLabel, verdicts } from "./api";
+import { DetailTabs, type DetailTab } from "./DetailTabs";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { alertsApi, api, fetchSma, hasSnapshot, sameFiling, Check, Evaluation, FalsifyRule, Judgement, JudgementInput, NewsItem, Verdict, hintLabel, isCoreCheck, humanCheckName, money, netCashFloor, estimatedCapNote, pct, stanceLabel, verdictLabel, verdicts } from "./api";
 import { LineChart } from "./LineChart";
 import { SmaPanel } from "./Trend";
 import { CompanyProfile, News, useProfile } from "./Profile";
 import { ProMetrics } from "./Metrics";
-import { AIDiagnosisCard, useDiagnoses } from "./AI";
+import { AIDiagnosisCard, useDiagnoses, when } from "./AI";
 import { FalsifyRules } from "./Falsify";
-import { AIBrief, AIPicture, JudgementPoints, Kpis, MarketSentiment, PeerCompare, agreeText, aiPicture, ruleText, sameRule, sentimentSummary, usePeers } from "./DetailParts";
+import { AIBrief, JudgementPoints, Kpis, MarketSentiment, PeerCompare, aiPicture, diagnosisSummary, ruleText, sameRule, usePeers } from "./DetailParts";
 export { JudgementPoints };
 import { md } from "./Home";
-import { SafetyMargin, mosSummary, scenarios, useValueParams, usd } from "./Value";
+import { SafetyMargin, mosSummary, scenarios, useValueParams } from "./Value";
 import { CheapCauses, rankedCauses } from "./Causes";
-import { Analysis, Profile } from "./api";
-import { SkillPanel, skillLine, useSkillRuns } from "./Skills";
+import { SkillPanel, useSkillRuns } from "./Skills";
 import { MoatCard } from "./Moat";
 import { HoldingsCard } from "./Holdings";
 
@@ -25,10 +27,13 @@ const layerTitles: Record<number, string> = {
 
 interface Props {
   ticker: string;
+  tab: DetailTab;
+  onTab: (tab: DetailTab) => void;
   order: string[]; // tickers of the list the user came from, for J/K
   listLabel: string;
   onOpen: (t: string) => void;
   onBack: () => void;
+  onReevaluated: () => void;
   onSaved: (cik: number, j: Judgement | null) => void;
 }
 
@@ -41,25 +46,35 @@ function toDraft(j: Judgement | null): JudgementInput {
   return { verdict: j.verdict, note: why === j.note ? "" : j.note, worry: j.worry, why, falsify: j.falsify, reviewOn: j.reviewOn, falsifyRules: j.falsifyRules ?? [] };
 }
 
+export const isEmptyJudgement = (d: JudgementInput) =>
+  !d.verdict && !d.reviewOn && !(d.note + d.worry + d.why + d.falsify).trim() && !d.falsifyRules.length;
+
 const sameDraft = (a: JudgementInput, b: JudgementInput) => JSON.stringify(a) === JSON.stringify(b);
 
-export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSaved }: Props) {
+export function CompanyDetail({ ticker, tab, onTab, order, listLabel, onOpen, onBack, onSaved, onReevaluated }: Props) {
   const [e, setE] = useState<Evaluation | null>(null);
   const [judgement, setJudgement] = useState<Judgement | null>(null);
   const [watching, setWatching] = useState(false);
   const [draft, setDraft] = useState<JudgementInput>(emptyDraft);
+  const [changingWatch, setChangingWatch] = useState(false);
+  const [retry, setRetry] = useState(0);
   const [error, setError] = useState("");
   const [msg, setMsg] = useState("");
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshStatus, setRefreshStatus] = useState("");
+  const applyEvaluation = (next: Evaluation) => {
+    setE({ ...next, nameZh: next.nameZh ?? e?.nameZh });
+    onReevaluated();
+  };
+  const reloadEvaluation = () => api.company(ticker).then((r) => applyEvaluation(r.evaluation));
   const refresh = async () => {
     if (!e || refreshing) return;
     setRefreshing(true);
     setRefreshStatus("");
     try {
       const r = await api.refreshCompany(ticker);
-      setE({ ...r.evaluation, nameZh: e.nameZh });
+      applyEvaluation(r.evaluation);
       const period = r.evaluation.ttm?.at(-1) ?? r.evaluation.years.at(-1);
       const quote = r.source ? ` · 行情来源 ${r.source === "nasdaq" ? "Nasdaq" : "Yahoo"}` : "";
       setRefreshStatus(`${new Date(r.checkedAt).toLocaleString()} 已检查 · ${r.evaluation.ttm?.length ? "TTM" : "年报"} 截至 ${period?.end}${quote}${r.warning ? " · " + r.warning : ""}`);
@@ -70,12 +85,30 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
     }
   };
   const prof = useProfile(ticker);
-  const ai = useDiagnoses(ticker);
+  const history = useDiagnoses(ticker);
+  const ai = { ...history, items: history.items?.filter((row) => row.kind === "xpulse" || sameFiling(row, e)) ?? null };
+  const oldAI = history.items?.filter((row) => (row.kind === "diagnosis" || row.kind === "rollup") && !sameFiling(row, e)) ?? [];
   const pic = aiPicture(ai);
   const peers = usePeers(ticker, e);
   const vp = useValueParams(ticker);
   const sr = useSkillRuns(ticker);
-  const [folds, setFolds] = useFolds();
+  const [target, setTarget] = useState<"six-k" | "fin" | null>(null);
+  const toFinance = (id: "six-k" | "fin") => {
+    setTarget(id);
+    onTab("financials");
+  };
+  useLayoutEffect(() => {
+    if (!target || tab !== "financials") return;
+    const el = document.getElementById(target);
+    if (el instanceof HTMLDetailsElement) {
+      el.open = true;
+      el.querySelector("summary")?.focus({ preventScroll: true });
+    } else {
+      el?.focus({ preventScroll: true });
+    }
+    el?.scrollIntoView({ block: "start" });
+    setTarget(null);
+  }, [target, tab]);
   const [nextEarnings, setNextEarnings] = useState<string | null>(null);
   const [editRules, setEditRules] = useState(false);
   useEffect(() => {
@@ -86,20 +119,23 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
     setDraft((d) => ({ ...d, falsifyRules: d.falsifyRules.some((x) => sameRule(x, r)) ? d.falsifyRules.filter((x) => !sameRule(x, r)) : [...d.falsifyRules, r] }));
 
   useEffect(() => {
+    let current = true;
     setE(null);
     setError("");
     setMsg("");
     api
       .company(ticker)
       .then((r) => {
+        if (!current) return;
         setE(r.evaluation);
         setJudgement(r.judgement);
         setWatching(r.watching);
         setDraft(toDraft(r.judgement));
       })
-      .catch((err) => setError(String(err.message ?? err)));
-    scrollTo(0, 0);
-  }, [ticker]);
+      .catch((err) => { if (current) setError(String(err.message ?? err)); });
+    window.scrollTo(0, 0);
+    return () => { current = false; };
+  }, [ticker, retry]);
 
   // Browser tab: "LULU · CareySon 选股系统"; restored on leaving the page.
   useEffect(() => {
@@ -116,19 +152,27 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
 
   const pick = (v: Verdict) => setDraft((d) => ({ ...d, verdict: d.verdict === v ? "" : v }));
 
+  const dirty = !sameDraft(draft, toDraft(judgement));
+  useUnsavedChanges(dirty);
+  const clearing = !!judgement && isEmptyJudgement(draft);
+  const canSave = dirty && !saving && !changingWatch && (clearing || !isEmptyJudgement(draft));
+  const canAdvance = canSave && !clearing && order.length > 1;
   const save = async (): Promise<boolean> => {
-    if (!e) return false;
+    if (!e || !canSave) return false;
+    if (clearing && !window.confirm("清空这家公司的判断、复盘日期和证伪条件？")) return false;
     setSaving(true);
     try {
-      const blank = !draft.verdict && !(draft.note + draft.worry + draft.why + draft.falsify).trim() && draft.falsifyRules.length === 0;
-      if (blank) {
-        if (judgement) await api.deleteJudgement(e.cik);
+      if (isEmptyJudgement(draft)) {
+        if (!judgement) return false;
+        await api.deleteJudgement(e.cik);
+        setDraft(emptyDraft);
         setJudgement(null);
         onSaved(e.cik, null);
-        setMsg(judgement ? "已清除判断" : "");
+        setMsg("已清除判断");
       } else {
         const j = await api.saveJudgement(e.cik, e.ticker, draft);
         setJudgement(j);
+        setDraft(current => current === draft ? toDraft(j) : current);
         if (j.verdict === "watch") setWatching(true); // the server adds it to the watchlist
         onSaved(e.cik, j);
         setMsg("");
@@ -146,154 +190,187 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
 
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
+      if (ev.defaultPrevented || ev.isComposing || ev.repeat || !e || saving || changingWatch) return;
+      if (tab === "judgement" && ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
         ev.preventDefault();
-        saveRef.current().then((ok) => ok && step(1));
+        if (canSave && !clearing) saveRef.current().then(ok => { if (ok && canAdvance) step(1); });
         return;
       }
       const tag = (ev.target as HTMLElement).tagName;
-      if (tag === "TEXTAREA" || tag === "INPUT" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT" || (ev.target as HTMLElement).isContentEditable || ev.metaKey || ev.ctrlKey || ev.altKey) return;
       if (ev.key === "j" || ev.key === "J") step(1);
       else if (ev.key === "k" || ev.key === "K") step(-1);
       else if (ev.key === "Escape") onBack();
-      else if (/^[1-5]$/.test(ev.key)) pick(verdicts[Number(ev.key) - 1]);
+      else if (/^[1-5]$/.test(ev.key) && !ev.repeat) {
+        pick(verdicts[Number(ev.key) - 1]);
+        onTab("judgement");
+      }
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [step, onBack]);
+  }, [step, onBack, onTab, tab, e, saving, changingWatch, canSave, clearing, canAdvance]);
 
-  // The panel's height follows its place on screen, so its button bar stays visible both
-  // at the top of the page (panel below the KPI strip) and once it sticks.
-  const sideRef = useRef<HTMLElement>(null);
-  useEffect(() => {
-    const fit = () => {
-      const el = sideRef.current;
-      if (!el) return;
-      const top = Math.max(68, el.getBoundingClientRect().top);
-      el.style.maxHeight = `${Math.max(420, innerHeight - top - 16)}px`;
-    };
-    fit();
-    addEventListener("scroll", fit, { passive: true });
-    addEventListener("resize", fit);
-    return () => {
-      removeEventListener("scroll", fit);
-      removeEventListener("resize", fit);
-    };
-  }, [e]);
-
-  const dirty = !sameDraft(draft, toDraft(judgement));
   const savedLabel = dirty ? "有未保存的修改" : judgement ? `已保存 ${new Date(judgement.updatedAt).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}` : "未保存";
-
-  return (
-    <>
-      <div className="stickybar">
-        <div className="in">
-          <div>
-            <button className="btn" onClick={onBack}>← 返回列表</button>
-            <span className="muted">{idx >= 0 && order.length > 1 ? `${listLabel} · 第 ${idx + 1} / ${order.length} 家` : ""}</span>
-          </div>
-          <div className="navwrap">
-            {order.length > 1 && (
-              <div>
-                <button className="btn" onClick={() => step(-1)}>‹ {at(-1)} <span className="kbd">K</span></button>
-                <button className="btn" onClick={() => step(1)}>{at(1)} › <span className="kbd">J</span></button>
-              </div>
-            )}
-            <ThemeToggle />
-          </div>
+  const navigation = (
+    <div className="detail-controls">
+      <div className="in">
+        <div>
+          <button className="btn" onClick={onBack}>← 返回列表</button>
+          {idx >= 0 && order.length > 1 && <span className="muted">{listLabel} · 第 {idx + 1} / {order.length} 家</span>}
+        </div>
+        <div className="navwrap">
+          {order.length > 1 && (
+            <div className="ticker-step">
+              <button className="btn" onClick={() => step(-1)}>‹ {at(-1)} <span className="kbd">K</span></button>
+              <button className="btn" onClick={() => step(1)}>{at(1)} › <span className="kbd">J</span></button>
+            </div>
+          )}
+          <ThemeToggle />
         </div>
       </div>
+    </div>
+  );
+  if (!e) return <>{navigation}<div className="page detail-page">
+    {error ? <p className="error">{ticker}：{error} <button className="link" onClick={() => setRetry(n => n + 1)}>重试</button></p> : <p className="muted">加载中…</p>}
+  </div></>;
 
-      <div className="page" style={{ paddingTop: 22 }}>
-        {error && <p className="error">{ticker}：{error}</p>}
-        {!e && !error && <p className="muted">加载中…</p>}
-        {e && (
-          <>
-            <Header e={e} judgement={judgement} />
-            <div className="quarterly-refresh">
-              <button className="btn" disabled={refreshing} onClick={refresh}>{refreshing ? "正在更新…" : "更新最新数据"}</button>
-              <span className="small muted" role="status">{refreshStatus || "检查最新财报与行情。TTM 随新报告披露而更新。"}</span>
-            </div>
-            <MoatCard ticker={ticker} ai={ai} />
-            <EstimateBanner e={e} />
-            {(() => {
-              const v = e.analysis?.value;
-              const sc = v ? scenarios(e, v, vp.saved) : null;
-              const mos = v ? mosSummary(e, v, pic.latest, vp.saved) : null;
-              const causes = rankedCauses(e, peers, prof.profile ?? null, pic.latest).hs;
-              const openCauses = () => {
-                setFolds((f) => ({ ...f, causes: true }));
-                setTimeout(() => document.getElementById("fold-causes")?.scrollIntoView({ behavior: "smooth", block: "start" }), 0);
-              };
-              const fold = (k: string) => ({ open: !!folds[k], toggle: () => setFolds((f) => ({ ...f, [k]: !f[k] })) });
-              return (
-                <>
-                  {e.valuation && <Kpis e={e} sc={sc} onRefreshed={() => api.company(ticker).then((r) => setE(r.evaluation))} />}
-                  <div className="body">
-                    <div className="main">
-                      <JudgementPoints e={e} ai={pic} causes={e.valuation ? causes : []} sc={sc} iv={mos?.iv ?? null} onAllCauses={openCauses} />
-                      {e.valuation ? <Charts e={e} news={prof.profile?.news ?? []} /> : <div className="card empty">未过 L1 质量层，未拉取行情与估值</div>}
-                      <Evidence e={e} imputed={sc?.imputed ?? false} />
-                      {e.valuation && <PeerCompare ticker={e.ticker} d={peers} />}
-                      <HoldingsCard profile={prof.profile} error={prof.error} />
-                      <Financials e={e} onRefreshed={() => api.company(ticker).then((r) => setE(r.evaluation))} />
-                      <div className="card folds">
-                        <div className="folds-cap">深度研判工具箱 · 按需展开，阅读偏好自动记忆</div>
-                        {e.valuation && (() => {
-                          const top = causes.filter((h) => h.rank >= 2).slice(0, 3);
-                          const traps = top.filter((h) => h.kind === "trap").length;
-                          return (
-                            <Fold id="causes" title="低价归因" {...fold("causes")}
-                              summary={top.length ? top.map((h) => h.label).join("、") : "数据层面暂无单一主因"}
-                              tag={`${causes.filter((h) => h.level === "high").length} 项高度吻合 · 共 ${causes.length} 项`} tone={traps > top.length / 2 ? "bad" : ""}>
-                              <CheapCauses e={e} profile={prof.profile ?? null} ai={pic.latest} peers={peers} />
-                            </Fold>
-                          );
-                        })()}
-                        <Fold id="news" title="近期动态" {...fold("news")} {...newsLine(prof.profile)}>
-                          <News profile={prof.profile} error={prof.error} />
-                        </Fold>
-                        <Fold id="mood" title="资金与舆情" {...fold("mood")} summary={sentimentSummary(prof.profile ?? null, pic, e).text} tag={sentimentSummary(prof.profile ?? null, pic, e).tag} tone={sentimentSummary(prof.profile ?? null, pic, e).tone}>
-                          <MarketSentiment e={e} profile={prof.profile} ai={ai} pic={pic} />
-                        </Fold>
-                        {e.analysis && (
-                          <Fold id="pro" title="财务体检" {...fold("pro")} {...proLine(e.analysis)}>
-                            <ProMetrics a={e.analysis} />
-                          </Fold>
-                        )}
-                        {e.analysis?.value && mos && (
-                          <Fold id="mos" title="安全边际" {...fold("mos")} summary={mos.text}
-                            tag={mos.buy == null ? "" : mos.below ? `已在买点内（≤ ${usd(mos.buy)}）` : `理想买点 ${usd(mos.buy)}`} tone={mos.below ? "good" : ""} est={sc?.imputed}>
-                            <SafetyMargin e={e} v={e.analysis.value} ai={pic.latest} vp={vp} />
-                          </Fold>
-                        )}
-                        <Fold id="skills" title="自定视角" {...fold("skills")} {...skillLine(sr)} tone={sr.pending.length ? "warn" : ""}>
-                          <SkillPanel ticker={e.ticker} sr={sr} />
-                        </Fold>
-                        <Fold id="ai" title="AI 会诊" {...fold("ai")} {...aiLine(pic, ai.pending.filter((p) => p.kind !== "xpulse").length)}>
-                          <AIBrief ai={ai} pic={pic} rules={draft.falsifyRules} onToggleRule={toggleRule}>
-                            <AIDiagnosisCard ticker={e.ticker} ai={ai} />
-                          </AIBrief>
-                        </Fold>
-                        <Fold id="ov" title="生意概览" {...fold("ov")} summary={firstSentence(prof.profile?.summary) || (prof.profile ? "暂无业务简介" : "正在调取年报与百科…")} tag="">
-                          <CompanyProfile fx={prof.profile?.revenue?.currency === e.currency ? e.fx : undefined} profile={prof.profile} error={prof.error} defaultOpen />
-                        </Fold>
-                      </div>
-                    </div>
-              <aside className="card side" ref={sideRef}>
-                <div className="sec head-sec">
-                  <div className="l4">
-                    <b>L4 投资研究判断</b>
-                    <span>{savedLabel}</span>
+  const latest = e.ttm?.at(-1);
+  const revenue = prof.profile?.revenue;
+  const annual = revenue && revenue.currency === e.currency && revenue.consolidatedOperatingIncome === undefined
+    ? e.years?.find(y => y.end === revenue.periodEnd) : undefined;
+  const sixK = latest?.source === "yahoo";
+  const v = e.analysis?.value;
+  const summary = v && vp.saved ? mosSummary(e, v, pic.latest, vp.saved) : null;
+  const conflict = (pic.latest.some(d => ["unclear","trap"].includes(d.result.stance)) || ["unclear","trap"].includes(pic.stance ?? "")) &&
+    (e.checks?.some(check => check.name === "P/FCF 历史分位" && check.pass) || (e.valuation?.upside ?? 0) > 0 || summary?.below);
+  const falsifiers = [...new Set(pic.latest.flatMap(d => d.result.falsify ?? []).concat(draft.falsify || []).filter(Boolean))].slice(0,4);
+  const gate = !hasSnapshot(e) ? "请先更新财报快照" : e.stage < 1 ? "仅估值参考（L1 未过）" : conflict ? "仅估值参考（诊断存在分歧）" : "";
+  const sc = v && vp.saved && !gate ? scenarios(e, v, vp.saved) : null;
+  const causes = rankedCauses(e, peers, prof.profile, pic.latest).hs;
+  const aiHead = diagnosisSummary(pic);
+  const aiRunning = ai.has("diagnosis") || ai.has("rollup") || sr.pending.length > 0;
+  return (
+    <>
+      {navigation}
+      <main className="page detail-page">
+        <Header e={e} judgement={judgement} onTab={onTab} refreshing={refreshing} refresh={refresh} />
+        {refreshStatus && <div className="small muted" role="status">{refreshStatus}</div>}
+        {latest?.dataIssue && (
+          <div className="error data-alert" role="alert">
+            <span>{latest.dataIssue}</span>
+            {sixK && <button className="link" onClick={() => toFinance("six-k")}>核验 6-K →</button>}
+          </div>
+        )}
+        {!hasSnapshot(e) && <p className="muted small">旧版估值快照。更新最新数据后查看当前估值。</p>}
+        {conflict && <section className="card risk-note"><strong>先核对核心证伪条件</strong><ul>{(falsifiers.length ? falsifiers : ["当前诊断缺少可检验的证伪条件"]).map((s,i) => <li key={i}>{s}</li>)}</ul></section>}
+        {msg && tab !== "judgement" && <div className="msg" role="status">{msg}</div>}
+        <DetailTabs active={tab} onSelect={onTab} status={{
+          financials: latest?.dataIssue ? "待核验" : undefined,
+          business: ai.has("moat") ? "分析中" : undefined,
+          market: ai.has("xpulse") ? "检索中" : undefined,
+          ai: aiRunning ? "运行中" : undefined,
+          judgement: dirty ? "未保存" : undefined,
+        }} panels={{
+          overview: (
+            <>
+              {hasSnapshot(e) && e.valuation
+                ? <Kpis gate={gate} e={e} sc={sc} onRefreshed={reloadEvaluation} />
+                : <FinancialSnapshot e={e} />}
+              <EstimateBanner e={e} onView={() => toFinance("fin")} />
+              {aiHead && (
+                <button className="card ai-preview" onClick={() => onTab("ai")}>
+                  <strong>AI 诊断 · {pic.stance ? stanceLabel[pic.stance] : "待判断"}{pic.latest.length > 1 && pic.agree !== pic.latest.length && "（有分歧）"}</strong>
+                  <span>{aiHead.result.summary}</span>
+                  <small>{when(aiHead.at)} · 查看详情 →</small>
+                </button>
+              )}
+              <JudgementPoints e={e} ai={pic} causes={causes} sc={sc} iv={gate ? null : summary?.iv ?? null} onAllCauses={() => onTab("causes")} />
+              <Evidence e={e} imputed={sc?.imputed ?? false} />
+            </>
+          ),
+          valuation: (
+            <>
+              {e.valuation ? <Charts e={e} news={prof.profile?.news ?? []} /> : (
+                <div className="card charts">
+                  {!latest?.dataIssue && <span className="muted">暂无可用估值</span>}
+                  <SmaPanel ticker={e.ticker} />
+                </div>
+              )}
+              {v && hasSnapshot(e) && (gate ? (
+                <details className="card valuation-reference">
+                  <summary>{gate}</summary>
+                  <SafetyMargin e={e} v={v} ai={[]} vp={vp} referenceOnly />
+                </details>
+              ) : <SafetyMargin e={e} v={v} ai={pic.latest} vp={vp} />)}
+            </>
+          ),
+          financials: (
+            <>
+              <Financials e={e} onRefreshed={reloadEvaluation} onVerify={sixK ? () => toFinance("six-k") : undefined} />
+              {sixK && <SixK e={e} saved={applyEvaluation} />}
+              {!!latest?.filingCapex?.length && (
+                <details className="card verified-capex">
+                  <summary>资本开支 · SEC 6-K 自动核验</summary>
+                  {latest.filingCapex.map(q => <p key={q.quarter_end_date}>{q.quarter_end_date} · 净资本开支 {money(q.capex, e.currency, e.fx)} · <a href={q.source_note} target="_blank" rel="noreferrer">公告原文</a></p>)}
+                </details>
+              )}
+              <ProMetrics a={e.analysis} />
+              <div className="filing-info muted small">
+                <span>报告币种 {e.currency}{e.fx ? `（1 USD = ${e.fx.toFixed(2)} ${e.currency}，估值折算美元）` : ""} · {e.taxonomy === "ifrs-full" ? "IFRS" : "US GAAP"}</span>
+                {!!latest?.overrides?.length && <span className="chip positive">含 6-K 人工核验</span>}
+                {hasSnapshot(e) && <span title={`财报版本 ${e.filingHash || "—"}${e.snapshotId ? "\n评估快照 " + e.snapshotId : ""}`}>财报版本 {(e.filingHash || e.snapshotId || "").slice(0, 12)}</span>}
+              </div>
+            </>
+          ),
+          business: (
+            <>
+              <MoatCard ticker={ticker} ai={ai} />
+              {e.valuation && <PeerCompare ticker={e.ticker} d={peers} />}
+              <CompanyProfile annual={annual} fx={revenue?.currency === e.currency ? e.fx : undefined} profile={prof.profile} error={prof.error} defaultOpen />
+            </>
+          ),
+          causes: (
+            <>
+              {latest?.dataIssue && <div className="risk-note card">现金流相关归因需等资本开支核验后再判断。</div>}
+              <CheapCauses e={e} profile={prof.profile} ai={pic.latest} peers={peers} />
+            </>
+          ),
+          market: (
+            <>
+              <HoldingsCard profile={prof.profile} error={prof.error} />
+              <MarketSentiment e={e} profile={prof.profile} error={prof.error} ai={ai} pic={pic} />
+              <News profile={prof.profile} error={prof.error} />
+            </>
+          ),
+          ai: (
+            <>
+              <AIBrief ai={ai} pic={pic} rules={draft.falsifyRules} onToggleRule={toggleRule}>
+                <AIDiagnosisCard embedded ticker={e.ticker} ai={ai} />
+              </AIBrief>
+              {oldAI.length > 0 && (
+                <details key={e.filingHash || e.snapshotId} className="card old-ai">
+                  <summary>历史财报记录 ({oldAI.length})</summary>
+                  <div className="old-ai-list">
+                    {oldAI.map((row) => (
+                      <details key={row.id} className="old-ai-item">
+                        <summary>{row.at.slice(0, 10)} · {row.engine} · {(row.filingHash || row.snapshotId)?.slice(0, 12) || "早期记录"}</summary>
+                        <p>{row.error || (row.result as { summary?: string }).summary}</p>
+                      </details>
+                    ))}
                   </div>
-                  <div className="q">当前低估值源于外部错杀，还是基本面恶化？</div>
+                </details>
+              )}
+              <SkillPanel hasL4={!!judgement && (!!(judgement.verdict + judgement.note + judgement.why + judgement.falsify).trim() || !!judgement.falsifyRules?.length)} filingHash={e.filingHash} snapshotId={e.snapshotId} ticker={e.ticker} sr={sr} />
+            </>
+          ),
+          judgement: (
+            <div className="judgement-layout">
+              <section className="card judgement-form">
+                <div className="card-head">
+                  <strong>L4 投资研究判断</strong>
+                  <span role="status">{savedLabel}</span>
                 </div>
-                <div className="side-scroll">
-                <div className="sec">
-                  <div className="cap">系统客观线索</div>
-                  <Signals e={e} />
-                </div>
-                <div className="sec">
+                <div className="judgement-fields">
                   <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                     <div className="cap">研究结论（快捷键 1–5）</div>
                     <div className="decisions" role="radiogroup" aria-label="结论">
@@ -308,7 +385,7 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
                   <Field label="市场核心担忧" placeholder="空头最担心的基本面风险是什么？当前股价隐含了怎样悲观的预期？" value={draft.worry} onChange={(worry) => setDraft({ ...draft, worry })} />
                   <Field label="错杀与修复依据" placeholder="有哪些可验证的商业事实或财务证据，说明当前压力属于阶段性扰动而非永久衰退？" value={draft.why} onChange={(why) => setDraft({ ...draft, why })} />
                   <div className="field">
-                    <span className="field-row">证伪条件（风险红线）<small className="muted">可从 AI 诊断一键采纳</small></span>
+                    <span className="field-row"><label htmlFor="falsify-text">证伪条件（风险红线）</label><button className="link" onClick={() => onTab("ai")}>从 AI 研究采纳 →</button></span>
                     {draft.falsifyRules.length > 0 && (
                       <div className="rtags">
                         {draft.falsifyRules.map((r, i) => (
@@ -319,7 +396,7 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
                         ))}
                       </div>
                     )}
-                    <textarea rows={2} placeholder="未来出现什么可观察的事实或财务指标变化，即说明上述错杀逻辑不成立？" value={draft.falsify} onChange={(ev) => setDraft({ ...draft, falsify: ev.target.value })} />
+                    <textarea id="falsify-text" rows={2} placeholder="未来出现什么可观察的事实或财务指标变化，即说明上述错杀逻辑不成立？" value={draft.falsify} onChange={(ev) => setDraft({ ...draft, falsify: ev.target.value })} />
                     {editRules ? (
                       <FalsifyRules rules={draft.falsifyRules} onChange={(falsifyRules) => setDraft({ ...draft, falsifyRules })} />
                     ) : (
@@ -328,44 +405,59 @@ export function CompanyDetail({ ticker, order, listLabel, onOpen, onBack, onSave
                   </div>
                   {draft.note && <Field label="补充研究笔记" value={draft.note} onChange={(note) => setDraft({ ...draft, note })} />}
                   <div className="field">
-                    <span>下次复盘日期</span>
+                    <label htmlFor="review-on">下次复盘日期</label>
                     <div className="review-row">
-                      <input type="date" value={draft.reviewOn} onChange={(ev) => setDraft({ ...draft, reviewOn: ev.target.value })} />
+                      <input id="review-on" type="date" value={draft.reviewOn} onInput={ev => setDraft({ ...draft, reviewOn: ev.currentTarget.value })} />
                       {nextEarnings && (() => {
-                        const after = new Date(Date.parse(nextEarnings) + 864e5).toLocaleDateString("sv");
+                        const after = new Date(Date.parse(nextEarnings) + 864e5).toISOString().slice(0, 10);
                         return <button className={`quick ${draft.reviewOn === after ? "on" : ""}`} onClick={() => setDraft({ ...draft, reviewOn: after })} title={`下次财报预计 ${nextEarnings}，将复盘设在财报次日`}>财报次日 {md(after)}</button>;
                       })()}
                     </div>
                   </div>
                   <label className="watchcheck">
-                    <input type="checkbox" checked={watching} onChange={async (ev) => {
-                      if (ev.target.checked) await alertsApi.watch(e.cik, e.ticker);
-                      else await alertsApi.unwatch(e.cik);
-                      setWatching(ev.target.checked);
+                    <input type="checkbox" checked={watching} disabled={saving || changingWatch} onChange={async (ev) => {
+                      const next = ev.currentTarget.checked;
+                      if (!next && !window.confirm(`从观察列表移除 ${e.ticker}？该公司的单独提醒规则和触发状态将清除。`)) return;
+                      setChangingWatch(true);
+                      setMsg("");
+                      try {
+                        if (next) await alertsApi.watch(e.cik, e.ticker);
+                        else await alertsApi.unwatch(e.cik);
+                        setWatching(next);
+                      } catch (err) {
+                        setMsg(`观察列表更新失败，${(err as Error).message}`);
+                      } finally {
+                        setChangingWatch(false);
+                      }
                     }} />
                     <span>纳入观察列表（复盘到期与证伪条件触发时发信提醒）{watching && <> · <a href="#/watch">管理规则</a></>}</span>
                   </label>
-                  {msg && <div className="msg">{msg}</div>}
-                </div>
+                  {msg && <div className="msg" role="status">{msg}</div>}
                 </div>
                 <div className="actions">
-                  <button className="btn" disabled={saving} onClick={save}>保存记录</button>
-                  <button className="btn primary" disabled={saving || order.length < 2} title="⌘/Ctrl + Enter" onClick={async () => (await saveRef.current()) && step(1)}>
+                  {dirty && <button className="link small" disabled={saving} onClick={() => { setDraft(toDraft(judgement)); setMsg(""); }}>撤销修改</button>}
+                  <button className="btn" disabled={!canSave} onClick={save}>{saving ? "保存中…" : clearing ? "清除记录" : "保存记录"}</button>
+                  {order.length > 1 && <button className="btn primary" disabled={!canAdvance} title="⌘/Ctrl + Enter" onClick={async () => (await saveRef.current()) && step(1)}>
                     保存并看下一家 →
-                  </button>
+                  </button>}
                 </div>
                 <p className="snapnote">
-                  保存时自动记录快照（现价{e.valuation ? ` $${e.valuation.price.toFixed(2)}` : ""}、估值倍数、利润率与 AI 结论），供后续复盘对照。
+                  保存时自动记录快照（股价、估值倍数、利润率与 AI 结论），供后续复盘对照。
                   {judgement?.snapshot?.metrics?.price ? ` 上次快照：$${judgement.snapshot.metrics.price.toFixed(2)}${judgement.snapshot.ai ? ` · AI「${stanceLabel[judgement.snapshot.ai]}」` : ""}` : ""}
                 </p>
+              </section>
+              <aside className="card judgement-signals">
+                <div className="card-head"><strong>系统客观线索</strong></div>
+                <div className="judgement-fields">
+                  <b>当前低估值源于外部错杀，还是基本面恶化？</b>
+                  <Signals e={e} />
+                  <button className="link" onClick={() => onTab("overview")}>回看核心研判要点 →</button>
+                </div>
               </aside>
-                  </div>
-                </>
-              );
-            })()}
-          </>
-        )}
-      </div>
+            </div>
+          ),
+        }} />
+      </main>
     </>
   );
 }
@@ -379,7 +471,26 @@ function Field({ label, placeholder, value, onChange }: { label: string; placeho
   );
 }
 
-function Header({ e, judgement }: { e: Evaluation; judgement: Judgement | null }) {
+// A completed daily close remains usable when incomplete financials suspend valuation.
+function ClosingQuote({ evaluation }: { evaluation: Evaluation }) {
+  const [quote, setQuote] = useState("");
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    setFailed(false);
+    fetchSma(evaluation.ticker).then(({ daily, currency }) => {
+      const last = daily.points.at(-1);
+      if (!last || !Number.isFinite(last.close) || last.close <= 0) throw new Error("缺少收盘价");
+      if (active) setQuote(`${currency === "USD" ? "$" : currency + " "}${last.close.toFixed(2)}（${last.date}）`);
+    }).catch(() => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, [evaluation]);
+  return <span aria-live="polite">最近收盘 {quote || (failed ? "暂无报价" : "加载中…")}{failed && quote && " · 本次行情更新失败"}</span>;
+}
+
+function Header({ e, judgement, onTab, refreshing, refresh }: {
+  e: Evaluation; judgement: Judgement | null; onTab: Props["onTab"]; refreshing: boolean; refresh: () => void;
+}) {
   const pill = (n: number, label: string) => {
     let state = e.stage >= n ? "pass" : e.stage === n - 1 ? "fail" : "skip";
     const warn = state === "pass" && e.checks.some((c) => c.layer === n && c.warn);
@@ -392,46 +503,61 @@ function Header({ e, judgement }: { e: Evaluation; judgement: Judgement | null }
     );
   };
   const v = e.valuation;
-  const mcap = v?.marketCapUsd;
+  const mcap = e.quote?.marketCapUsd || v?.marketCapUsd;
+  const estimated = e.quote?.marketCapUsd ? e.quote.marketCapEstimated : v?.marketCapEstimated;
+  const quote = e.quote;
+  const report = e.ttm?.at(-1) ?? e.years.at(-1);
+  const close = quote?.date && quote.price > 0 ? quote : undefined;
+  const high = quote?.high5y ?? v?.high5y;
+  const drawdown = quote?.drawdown ?? v?.drawdown;
   return (
-    <div className="dhead">
-      <div>
-        <div className="title">
-          <b>{e.ticker}</b>
-          {e.nameZh && <span className="zh">{e.nameZh}</span>}
-          <span>{e.name}</span>
+    <header className="dhead">
+      <div className="company-title">
+        <h1>{e.ticker}{e.nameZh && <span>{e.nameZh}</span>}</h1>
+        <span>{e.name}</span>
+        <div className="pills">
+          {pill(1, "L1 质量")}
+          {pill(2, "L2 错位")}
+          {pill(3, "L3 凸性")}
+          <button onClick={() => onTab("judgement")} className={`pill ${judgement?.verdict ? "v-" + judgement.verdict : "l4"}`}>
+            L4 {judgement?.verdict ? verdictLabel[judgement.verdict] : "待判断"}
+          </button>
         </div>
-        <div className="meta">
-          {[e.sector, e.industry].filter(Boolean).join(" / ") || "行业未知"}
-          {mcap != null && mcap > 0 && (
-            <>
-              {" · "}
-              <span className="meta-mcap" title={v?.marketCapEstimated ? "按股价 × 股数估算" : "Yahoo 市值，按现价调整"}>
-                市值 {money(mcap)}
-                {v?.marketCapEstimated ? "（估）" : ""}
-              </span>
-            </>
-          )}
-          {v?.price != null && Number.isFinite(v.price) && <> · 现价 ${v.price.toFixed(2)}</>}
-          {" · "}报告币种 {e.currency}
-          {e.fx ? `（1 USD = ${e.fx.toFixed(2)} ${e.currency}，估值折算美元）` : ""} · {e.taxonomy === "ifrs-full" ? "IFRS" : "US GAAP"} · 财报{" "}
-          {e.ttm?.length ? `截至 ${e.ttm[e.ttm.length - 1].end}（季报）` : `截至 ${e.years[e.years.length - 1]?.end}（年报）`} ·{" "}
-          <a href={`https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=${e.cik}&type=10-K`} target="_blank" rel="noreferrer">
-            SEC 申报
-          </a>
-        </div>
+        <button className="btn refresh-data" title="缺失的季度资本开支将自动核对 SEC 6-K" disabled={refreshing} onClick={refresh}>
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M20 10a8 8 0 1 0-2 7M20 4v6h-6" />
+          </svg>
+          {refreshing ? "正在更新…" : "更新财报与行情"}
+        </button>
       </div>
-      <div className="pills">
-        {pill(1, "L1 质量")}
-        {pill(2, "L2 错位")}
-        {pill(3, "L3 凸性")}
-        {judgement?.verdict ? (
-          <div className={`pill v-${judgement.verdict}`}><span>●</span><span>L4 {verdictLabel[judgement.verdict]}</span></div>
-        ) : (
-          <div className="pill l4"><span>○</span><span>L4 待判断</span></div>
-        )}
+      <div className="company-facts">
+        <span>{[e.sector, e.industry].filter(Boolean).join(" / ") || "行业未知"}</span>
+        {close ? <span>收盘 <b>${close.price.toFixed(2)}</b> · {close.date}</span>
+          : v && Number.isFinite(v.price) ? <span>现价 <b>${v.price.toFixed(2)}</b></span> : <ClosingQuote evaluation={e} />}
+        {high != null && high > 0 && <span>5 年高点 ${high.toFixed(2)}{drawdown != null && `（回撤 ${pct(drawdown,1)}）`}</span>}
+        {mcap != null && mcap > 0 && <span title={estimated ? estimatedCapNote(e) : "Yahoo 市值，按现价调整"}>市值 <b>{money(mcap)}</b>{estimated && "（估）"}</span>}
+        <span>{e.ttm?.length ? "季报" : "年报"} {report?.end || "—"} · {e.currency}</span>
+        <a href={`https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=${e.cik}`} target="_blank" rel="noreferrer">SEC 申报 ↗</a>
       </div>
-    </div>
+    </header>
+  );
+}
+
+// Where valuation is unavailable, show only reported operations, without inferring FCF.
+export function FinancialSnapshot({ e }: { e: Evaluation }) {
+  const last = e.ttm?.at(-1) ?? e.years.at(-1);
+  if (!last) return null;
+  const margin = (n?: number) => n != null && last.revenue != null && last.revenue > 0 ? pct(n / last.revenue, 1) : "—";
+  const cells = [
+    [`${e.ttm?.length ? "TTM" : "年报"} 营收`, money(last.revenue, e.currency, e.fx)],
+    ["毛利率", margin(last.grossProfit)],
+    ["营业利润率", margin(last.opIncome)],
+    ["经营现金流", money(last.ocf, e.currency, e.fx)],
+  ];
+  return (
+    <dl className="card financial-snapshot" aria-label={`截至 ${last.end} 的财务简报`}>
+      {cells.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+    </dl>
   );
 }
 
@@ -471,7 +597,7 @@ function Charts({ e, news }: { e: Evaluation; news: NewsItem[] }) {
       />
       <LineChart
         title="P/FCF 估值历史"
-        note={`对数坐标 · 市值 ÷ 近3年平均 FCF · 月末市值 ${reported} 个月，股价倒推 ${v.historyMonths - reported} 个月`}
+        note={`对数坐标 · 市值 ÷ 常态 FCF · 月末市值 ${reported} 个月，股价倒推 ${v.historyMonths - reported} 个月`}
         width={460}
         height={190}
         log
@@ -490,16 +616,22 @@ function Charts({ e, news }: { e: Evaluation; news: NewsItem[] }) {
 type RowState = "p" | "w" | "f" | "n";
 const icons: Record<RowState, string> = { p: "✓", w: "!", f: "✕", n: "–" };
 
-function Evidence({ e, imputed }: { e: Evaluation; imputed: boolean }) {
+export function Evidence({ e, imputed }: { e: Evaluation; imputed: boolean }) {
   const [open, setOpen] = useState<Record<number, boolean>>({});
+  const v = e.valuation;
+  const period = e.ttm?.at(-1) ?? e.years.at(-1);
+  const floor = netCashFloor(e);
+  const local = (amount: number) => money(amount, e.currency, e.fx);
+  const sensitive = v?.convexity != null && v.downside != null && v.downside < 0 && v.downside > -0.01 && v.downsidePrice != null;
   return (
     <div className="card">
       <div className="card-head">
         <strong>三关筛选证据</strong>
-        <span>默认仅展示边际预警与未过线项 · 点击各层可展开全部指标</span>
+        <span>默认展示预警、临界和未通过项 · 展开各层查看全部指标</span>
       </div>
       {[1, 2, 3].map((n) => {
         const checks = e.checks.filter((c) => c.layer === n);
+        const core = checks.filter(isCoreCheck);
         const reached = e.stage >= n - 1;
         const state = (c: Check): RowState => (!reached ? "n" : !c.pass ? "f" : c.warn || c.near ? "w" : "p");
         const rows = checks.map((c) => ({ c, s: state(c) }));
@@ -507,25 +639,35 @@ function Evidence({ e, imputed }: { e: Evaluation; imputed: boolean }) {
         const trendWarns = rows.filter((r) => r.c.warn && r.s === "w").length;
         const warns = rows.filter((r) => r.s === "w").length - trendWarns;
         const isOpen = !!open[n];
-        const shown = isOpen ? rows : rows.filter((r) => r.s === "f" || r.c.warn);
+        const shown = isOpen ? rows : rows.filter((r) => r.s === "f" || r.s === "w");
         const [summary, tone] = !checks.length
           ? ["未评估", "skip"]
           : !reached
             ? ["前一层未通过 · 仅供参考", "skip"]
             : fails
               ? [`${fails} 项未通过`, "fail"]
-              : [`${checks.length}/${checks.length} 通过`, "pass"];
+              : [core.length ? `${core.length}/${core.length} 通过` : "仅供参考", "pass"];
         return (
           <div key={n} className="group">
             <button aria-expanded={isOpen} onClick={() => setOpen((o) => ({ ...o, [n]: !o[n] }))} disabled={!checks.length}>
               <span className="chev">{isOpen ? "▾" : "▸"}</span>
               <span className="key">L{n}</span>
               <span className="gtitle">{layerTitles[n]}</span>
+              {n === 2 && v?.marketCapEstimated && <span className="chip neutral" title={estimatedCapNote(e)}>估算市值</span>}
               {n === 3 && imputed && <em className="est" title="凸性用到的 FCF 含估算资本开支">估</em>}
               {trendWarns > 0 && reached && <span className="chip warn">{trendWarns} 项预警</span>}
               {warns > 0 && reached && <span className="chip neutral">{warns} 项临界</span>}
               <span className={`sum ${tone}`}>{summary}</span>
             </button>
+            {n === 1 && isOpen && floor != null && period?.cash != null && period.liabilities != null && (
+              <p className="evidence-note">现金及短投 {local(period.cash)} − 总负债 {local(period.liabilities)}，净现金至少为 {local(floor)}。有息债务未单列，无法计算精确的偿还周期。</p>
+            )}
+            {n === 2 && isOpen && v?.marketCapEstimated && (
+              <p className="evidence-note">{estimatedCapNote(e)}</p>
+            )}
+            {n === 3 && sensitive && (
+              <p className="evidence-note sensitive">模型压力价 ${v.downsidePrice!.toFixed(2)}，仅比估值时股价低 {pct(-v.downside!, 2)}。下行估计接近零会放大赔率，实际跌幅可能更大。</p>
+            )}
             {shown.length > 0 && (
               <div className="rows">
                 {shown.map(({ c, s }) => {
@@ -535,7 +677,7 @@ function Evidence({ e, imputed }: { e: Evaluation; imputed: boolean }) {
                   const val = c.value.replace(/([+-]?\d+(?:\.\d+)?)pp/g, (_, x: string) => `${Number(x) >= 0 ? "+" : "−"}${Math.abs(Number(x)).toFixed(1)} 个百分点`);
                   return (
                     <div key={c.name} className={`crow ${s}`}>
-                      <span className="ic" aria-label={{ p: "通过", w: "临界", f: "未通过", n: "未计入" }[s]}>{icons[s]}</span>
+                      <span className="ic" aria-label={{ p: "通过", w: c.warn ? "预警" : "临界", f: "未通过", n: "未计入" }[s]}>{icons[s]}</span>
                       <span className="lbl">{lbl}{c.name.startsWith("趋势") && <small className="newrule">边际趋势</small>}</span>
                       <span className="val">{val}</span>
                       <span className="th">{c.rule}</span>
@@ -576,7 +718,7 @@ function Signals({ e }: { e: Evaluation }) {
   );
 }
 
-function Financials({ e, onRefreshed }: { e: Evaluation; onRefreshed: () => Promise<unknown> }) {
+function Financials({ e, onRefreshed, onVerify }: { e: Evaluation; onRefreshed: () => Promise<unknown>; onVerify?: () => void }) {
   // Latest TTM (if a 10-Q is newer than the annual report) on top, then fiscal years.
   const [all, setAll] = useState(false);
   const latestTTM = e.ttm?.length ? e.ttm[e.ttm.length - 1] : null;
@@ -588,7 +730,7 @@ function Financials({ e, onRefreshed }: { e: Evaluation; onRefreshed: () => Prom
   // Lenders and marketplaces with credit books push loan/deposit flows through operating cash flow.
   const fcfMarginOdd = ys.slice(0, 3).some((y) => y.fcf != null && y.revenue != null && y.revenue > 0 && y.fcf / y.revenue > 0.3);
   return (
-    <div className="card" id="fin">
+    <div className="card" id="fin" tabIndex={-1}>
       <div className="card-head">
         <strong>历年财务与最新 TTM（滚动 12 个月）</strong>
         <span>报告原币 {e.currency}{e.currency !== "USD" && e.currency !== "CNY" && e.currency !== "RMB" && e.fx && e.fx > 0 ? `（参考汇率 1 USD = ${e.fx} ${e.currency}）` : ""}{latestTTM ? " · 利润率标黄代表低于自身 5 年中位水平" : " · 仅披露年报"}{ys.some((y) => y.capexImputed) ? " · 估 = 按历史比例估算资本开支" : ""}</span>
@@ -597,7 +739,7 @@ function Financials({ e, onRefreshed }: { e: Evaluation; onRefreshed: () => Prom
         <div className="inner">
           <div className="frow h">
             <span>财年末</span><span>收入</span><span>毛利率</span><span>营业利润率</span><span>经营现金流</span><span>资本开支</span>
-            <span className="strong">FCF</span>
+            <span className="strong">FCF / 股东 FCF</span>
             <span>
               {fcfMarginOdd && (
                 <span className="chip warn" title="近 3 年有 FCF 利润率 > 30%；若含信贷/存款业务，OCF 可能失真">
@@ -617,9 +759,9 @@ function Financials({ e, onRefreshed }: { e: Evaluation; onRefreshed: () => Prom
                 <span><span className={y.ttm && y.revenue != null && y.revenue > 0 && y.grossProfit != null && e.quality.grossMargin != null && y.grossProfit / y.revenue < e.quality.grossMargin ? "flag" : ""}>{ratio(y.grossProfit, y.revenue)}</span></span>
                 <span><span className={y.ttm && y.revenue != null && y.revenue > 0 && y.opIncome != null && e.quality.opMargin != null && y.opIncome / y.revenue < e.quality.opMargin ? "flag" : ""}>{ratio(y.opIncome, y.revenue)}</span></span>
                 <span>{m(y.ocf)}</span>
-                <span>{y.capexImputed ? `估 ${m(y.ocf! - y.fcf!)}` : m(y.capex)}</span>
-                <span className="strong"><F>{m(y.fcf)}</F></span>
-                <span>{ratio(y.fcf, y.revenue)}</span>
+                <span>{y.dataIssue ? (onVerify ? <button className="link nowrap" title="点击展开并补充 SEC 6-K 数据" onClick={onVerify}>待核验 · 补 6-K</button> : "待核验") : y.filingCapex?.length ? <>{m(y.capex)}<small>含 SEC 自动核验</small></> : y.overrides?.length ? <>{m(y.capex)}<small>含 6-K 人工核验</small></> : y.capexImputed ? `估 ${m(y.ocf! - y.fcf!)}` : m(y.capex)}</span>
+                <span className="strong"><F>{y.dataIssue ? "待核验" : m(y.fcf)}</F><small>{m(!y.dataIssue && !y.capexImputed && y.ocf != null && y.capex != null && y.sbc != null ? y.ocf-y.capex-y.sbc : undefined)}</small></span>
+                <span>{y.dataIssue ? "—" : ratio(y.fcf, y.revenue)}</span>
                 <span>{m(y.cash)}</span>
                 <span>{m(y.debt)}</span>
               </div>
@@ -645,7 +787,7 @@ function Financials({ e, onRefreshed }: { e: Evaluation; onRefreshed: () => Prom
 function QuarterlyRefresh({ e, onRefreshed }: { e: Evaluation; onRefreshed: () => Promise<unknown> }) {
   const [state, setState] = useState<"" | "busy" | string>("");
   const yahoo = e.ttm?.at(-1)?.source === "yahoo";
-  const noQuarters = !e.ttm?.length && (e.notes ?? []).some((n) => n.includes("不提交季报"));
+  const noQuarters = !e.ttm?.length && (e.notes ?? []).some((n) => n.includes("不提交季报") || n.includes("未纳入此后的季度变化"));
   if (!yahoo && !noQuarters) return null;
   const pull = async () => {
     setState("busy");
@@ -670,88 +812,16 @@ function QuarterlyRefresh({ e, onRefreshed }: { e: Evaluation; onRefreshed: () =
   );
 }
 
-// ---------- folded cards ----------
-
-const FOLD_KEY = "detail-folds";
-function useFolds() {
-  const [f, setF] = useState<Record<string, boolean>>(() => {
-    try {
-      return JSON.parse(localStorage.getItem(FOLD_KEY) ?? "{}");
-    } catch {
-      return {};
-    }
-  });
-  useEffect(() => localStorage.setItem(FOLD_KEY, JSON.stringify(f)), [f]);
-  return [f, setF] as const;
-}
-
-function Fold({ id, title, summary, tag, tone = "", est, open, toggle, children }: {
-  id: string; title: string; summary: string; tag: string; tone?: string; est?: boolean; open: boolean; toggle: () => void; children: React.ReactNode;
-}) {
-  return (
-    <div className={`fold ${open ? "open" : ""}`} id={`fold-${id}`}>
-      <button className="fold-head" aria-expanded={open} onClick={toggle}>
-        <span className="chev">{open ? "▾" : "▸"}</span>
-        <b>{title}</b>
-        <span className="fold-sum" title={summary}>{summary}</span>
-        <span className={`fold-tag ${tone}`}>{est && <em className="est">估</em>}{tag}</span>
-      </button>
-      {open && <div className="fold-body">{children}</div>}
-    </div>
-  );
-}
-
-const firstSentence = (t?: string) => (t ?? "").split(/(?<=[。.!?！？])\s*/)[0].slice(0, 120);
-
-function newsLine(p: Profile | null) {
-  const ns = p?.news ?? [];
-  if (!p) return { summary: "加载中…", tag: "" };
-  if (!ns.length) return { summary: "没有近期新闻", tag: "" };
-  const moved = ns.filter((n) => n.move != null && Math.abs(n.move) >= 0.03);
-  const big = moved.reduce<typeof ns[number] | null>((a, b) => (!a || Math.abs(b.move!) > Math.abs(a.move!) ? b : a), null);
-  return {
-    summary: big ? `${big.title}（${pct(big.move, 1)}）` : ns[0].title,
-    tag: `${ns.length} 条${moved.length ? ` · ${moved.length} 条有价格反应` : ""}`,
-  };
-}
-
-function proLine(a: Analysis) {
-  const roic = a.groups.flatMap((g) => g.metrics).find((m) => m.name === "ROIC");
-  const accrual = a.groups.flatMap((g) => g.metrics).find((m) => m.name.includes("FCF / 净利润") || m.name.includes("现金转化"));
-  const zone = { safe: "安全", grey: "灰区", distress: "危险" } as const;
-  const bits = [
-    a.fscore ? `Piotroski ${a.fscore.value}/${a.fscore.max}` : "",
-    a.zscore ? `Altman Z ${a.zscore.value.toFixed(1)}（${zone[a.zscore.zone]}）` : "",
-    accrual?.value != null ? `${accrual.name} ${pct(accrual.value)}` : "",
-    roic?.value != null ? `ROIC ${pct(roic.value)}` : "",
-  ].filter(Boolean);
-  const f = a.fscore?.value;
-  const [tag, tone] = f == null ? ["", ""] : f >= 7 ? ["基本面在改善", "good"] : f <= 3 ? ["基本面在恶化", "bad"] : ["中性", ""];
-  return { summary: bits.join(" · ") || "数据不足", tag, tone };
-}
-
-function aiLine(pic: AIPicture, running: number) {
-  const head = pic.rollup ?? pic.latest[0];
-  if (!head) return { summary: running ? "诊断中…" : "还没有 AI 诊断", tag: running ? "诊断中" : "", tone: "" };
-  const st = pic.stance;
-  const ag = agreeText(pic.agree, pic.latest.length);
-  return {
-    summary: `${ag ? `${ag} · ` : ""}${head.result.summary}`,
-    tag: `${running ? "诊断中 · " : ""}${st ? stanceLabel[st] : "—"}`,
-    tone: st === "mispriced" ? "good" : st === "trap" ? "bad" : st === "unclear" ? "warn" : "",
-  };
-}
-
 // FCF built on estimated capex: say so once, at the top, and mark every number that uses it.
-function EstimateBanner({ e }: { e: Evaluation }) {
+function EstimateBanner({ e, onView }: { e: Evaluation; onView: () => void }) {
   const ys = [...e.years.slice(-5), ...(e.ttm ?? []).slice(-1)].filter((y) => y.capexImputed);
   if (!ys.length) return null;
   const label = [...new Set(ys.map((y) => (y.ttm ? `TTM ${y.end.slice(0, 7)}` : y.end.slice(0, 4))))].join("、");
   return (
     <div className="est-banner">
       <em className="est">估</em>
-      <span>{label} 资本开支未单列，按历史资本开支/收入中位估算；依赖 FCF 的指标均带「估」标记。</span>
-      <a href="#fin" onClick={(ev) => { ev.preventDefault(); document.getElementById("fin")?.scrollIntoView({ behavior: "smooth" }); }}>看财务表</a>
+      <span>{label} 资本开支未单列，按历史资本开支占收入的比例估算。</span>
+      <button className="link" onClick={onView}>看财务表 →</button>
     </div>
   );
 }

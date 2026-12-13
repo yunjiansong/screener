@@ -1,13 +1,28 @@
 // Package model holds the data shared between ingestion, screening, storage and the API.
 package model
 
-import "time"
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"time"
+)
 
 // Year is one fiscal year of reported fundamentals in the company's reporting currency.
 // Nil means the company did not report the item (or we could not map it).
+type QuarterOverride struct {
+	End            string   `json:"quarter_end_date"`
+	Capex          *float64 `json:"capex,omitempty"`
+	SBC            *float64 `json:"sbc,omitempty"`
+	RestrictedCash *float64 `json:"restricted_cash,omitempty"`
+	Source         string   `json:"source_note"`
+}
 type Year struct {
-	End string `json:"end"`           // fiscal year end date, YYYY-MM-DD (quarter end for TTM)
-	TTM bool   `json:"ttm,omitempty"` // trailing twelve months built from 10-Q year-to-date figures
+	FilingCapex  []QuarterOverride `json:"filingCapex,omitempty"`
+	Overrides    []QuarterOverride `json:"overrides,omitempty"`
+	MissingCapex []string          `json:"missingCapex,omitempty"`
+	End          string            `json:"end"`           // fiscal year end date, YYYY-MM-DD (quarter end for TTM)
+	TTM          bool              `json:"ttm,omitempty"` // trailing twelve months built from 10-Q year-to-date figures
 	// Source is "" for SEC XBRL, "yahoo" for a TTM summed from Yahoo quarterly figures
 	// (foreign filers, whose quarterly results are not in XBRL).
 	Source      string   `json:"source,omitempty"`
@@ -19,36 +34,51 @@ type Year struct {
 	Capex       *float64 `json:"capex,omitempty"`
 	// CapexImputed marks years where capex was untagged and estimated from the company's median
 	// capex/revenue; FCF then uses the estimate.
-	CapexImputed bool     `json:"capexImputed,omitempty"`
-	FCF          *float64 `json:"fcf,omitempty"`
-	Shares       *float64 `json:"shares,omitempty"` // weighted average, diluted where available
-	Cash         *float64 `json:"cash,omitempty"`   // cash + short-term investments
-	Debt         *float64 `json:"debt,omitempty"`   // interest-bearing debt excluding leases
-	Equity       *float64 `json:"equity,omitempty"`
+	CapexImputed   bool   `json:"capexImputed,omitempty"`
+	CapexAccession string `json:"capexAccession,omitempty"` // issuer-specific purchase total from the primary filing
+	// The only available cash tag includes an unknown amount of restricted cash.
+	CashIncludesRestricted bool     `json:"cashIncludesRestricted,omitempty"`
+	FCF                    *float64 `json:"fcf,omitempty"`
+	Shares                 *float64 `json:"shares,omitempty"` // weighted average, diluted where available
+	Cash                   *float64 `json:"cash,omitempty"`   // cash + short-term investments
+	Debt                   *float64 `json:"debt,omitempty"`   // interest-bearing debt excluding leases
+	Equity                 *float64 `json:"equity,omitempty"`
 
 	// Items used only by the professional metrics (screen.Analysis).
 	ShareComparison *ShareComparison `json:"shareComparison,omitempty"`
 	ShareIssuance   *float64         `json:"shareIssuance,omitempty"` // reported cash proceeds, in reporting currency
 	CommonStockCash *CommonStockCash `json:"commonStockCash,omitempty"`
+	PriorRevenue    *float64         `json:"priorRevenue,omitempty"` // 4-quarter sum ending 1 year earlier (when 8 quarters exist)
+	PriorAssets     *float64         `json:"priorAssets,omitempty"`  // balance-sheet total assets 1 year earlier (5th quarter)
 
-	SBC         *float64 `json:"sbc,omitempty"`       // share-based compensation
-	DA          *float64 `json:"da,omitempty"`        // depreciation & amortization
-	Interest    *float64 `json:"interest,omitempty"`  // interest expense
-	RD          *float64 `json:"rd,omitempty"`        // R&D expense
-	SGA         *float64 `json:"sga,omitempty"`       // SG&A expense
-	Buyback     *float64 `json:"buyback,omitempty"`   // cash spent repurchasing shares
-	Dividends   *float64 `json:"dividends,omitempty"` // cash dividends paid
-	Tax         *float64 `json:"tax,omitempty"`
-	Pretax      *float64 `json:"pretax,omitempty"`
-	Assets      *float64 `json:"assets,omitempty"`
-	CurAssets   *float64 `json:"curAssets,omitempty"`
-	CurLiab     *float64 `json:"curLiab,omitempty"`
-	Liabilities *float64 `json:"liabilities,omitempty"`
-	Retained    *float64 `json:"retained,omitempty"`
-	Inventory   *float64 `json:"inventory,omitempty"`
-	Receivables *float64 `json:"receivables,omitempty"`
-	Goodwill    *float64 `json:"goodwill,omitempty"`
-	Intangibles *float64 `json:"intangibles,omitempty"`
+	RestrictedCash   *float64 `json:"restrictedCash,omitempty"`
+	ShortInvestments *float64 `json:"shortInvestments,omitempty"`
+	Minority         *float64 `json:"minorityInterest,omitempty"`
+	Payables         *float64 `json:"payables,omitempty"`
+	PayablesChange   *float64 `json:"payablesChange,omitempty"`
+	InventoryChange  *float64 `json:"inventoryChange,omitempty"`
+	QuarterSBC       *float64 `json:"quarterSbc,omitempty"`
+	NetCashQoQ       *float64 `json:"netCashQoQ,omitempty"`
+	CashStress       bool     `json:"cashStress,omitempty"`
+	DataIssue        string   `json:"dataIssue,omitempty"`
+	SBC              *float64 `json:"sbc,omitempty"`       // share-based compensation
+	DA               *float64 `json:"da,omitempty"`        // depreciation & amortization
+	Interest         *float64 `json:"interest,omitempty"`  // interest expense
+	RD               *float64 `json:"rd,omitempty"`        // R&D expense
+	SGA              *float64 `json:"sga,omitempty"`       // SG&A expense
+	Buyback          *float64 `json:"buyback,omitempty"`   // cash spent repurchasing shares
+	Dividends        *float64 `json:"dividends,omitempty"` // cash dividends paid
+	Tax              *float64 `json:"tax,omitempty"`
+	Pretax           *float64 `json:"pretax,omitempty"`
+	Assets           *float64 `json:"assets,omitempty"`
+	CurAssets        *float64 `json:"curAssets,omitempty"`
+	CurLiab          *float64 `json:"curLiab,omitempty"`
+	Liabilities      *float64 `json:"liabilities,omitempty"`
+	Retained         *float64 `json:"retained,omitempty"`
+	Inventory        *float64 `json:"inventory,omitempty"`
+	Receivables      *float64 `json:"receivables,omitempty"`
+	Goodwill         *float64 `json:"goodwill,omitempty"`
+	Intangibles      *float64 `json:"intangibles,omitempty"`
 }
 
 // CommonStockCash is the ordinary-share scope when total equity issuance is unavailable.
@@ -60,22 +90,36 @@ type CommonStockCash struct {
 
 // ShareComparison keeps the two counts used for one YoY observation on the same share basis.
 type ShareComparison struct {
-	Current    float64 `json:"current"`
-	Prior      float64 `json:"prior"`
-	CurrentEnd string  `json:"currentEnd"`
-	PriorEnd   string  `json:"priorEnd"`
-	Basis      string  `json:"basis"` // outstanding, basicAverage or dilutedAverage
-	Accession  string  `json:"accession"`
+	OrdinaryPerADS float64 `json:"ordinaryPerAds,omitempty"` // same 20-F cover, same traded symbol
+	Current        float64 `json:"current"`
+	Prior          float64 `json:"prior"`
+	CurrentEnd     string  `json:"currentEnd"`
+	PriorEnd       string  `json:"priorEnd"`
+	Basis          string  `json:"basis"` // outstanding, basicAverage or dilutedAverage
+	Accession      string  `json:"accession"`
+}
+
+// CashReport is one published version of a fiscal year's cash flows.
+// A nil FCF marks an annual filing without verifiable capex for historical valuation.
+type CashReport struct {
+	Imputed  bool     `json:"imputed,omitempty"`
+	Filed    string   `json:"filed"`
+	FCF      *float64 `json:"fcf,omitempty"`
+	OwnerFCF *float64 `json:"ownerFcf,omitempty"`
 }
 
 type Company struct {
-	CIK      int    `json:"cik"`
-	Ticker   string `json:"ticker"`
-	Name     string `json:"name"`
-	Exchange string `json:"exchange"`
-	Currency string `json:"currency"` // reporting currency
-	Taxonomy string `json:"taxonomy"` // us-gaap or ifrs-full
-	Years    []Year `json:"years"`    // fiscal years, ascending by End
+	// Historical pricing inputs, keyed by fiscal year end, oldest filing first.
+	// Keep these outside FilingHash: the current financial statements are unchanged.
+	CashHistory  map[string][]CashReport    `json:"cashHistory,omitempty"`
+	QuarterFacts map[string]QuarterOverride `json:"secQuarterFacts,omitempty"`
+	CIK          int                        `json:"cik"`
+	Ticker       string                     `json:"ticker"`
+	Name         string                     `json:"name"`
+	Exchange     string                     `json:"exchange"`
+	Currency     string                     `json:"currency"` // reporting currency
+	Taxonomy     string                     `json:"taxonomy"` // us-gaap or ifrs-full
+	Years        []Year                     `json:"years"`    // fiscal years, ascending by End
 	// TTM holds up to three trailing-twelve-month periods ending at the latest 10-Q quarter
 	// (one year apart, ascending). Empty when the annual report is the latest filing, and
 	// always for foreign filers, which file no 10-Q.
@@ -118,6 +162,34 @@ func dayDiff(a, b string) int {
 func (c *Company) Latest() Year {
 	r := c.Recent()
 	return r[len(r)-1]
+}
+
+// FilingHash returns a deterministic content hash of the company's reported and verified
+// financial facts (excluding market prices, FX, peer hints, and screening scores).
+// Price refreshes do not change FilingHash, so AI diagnoses and moat analyses stay valid
+// until a new filing or 6-K override alters the underlying financials.
+func (c *Company) FilingHash() string {
+	if c == nil || (len(c.Years) == 0 && len(c.TTM) == 0) {
+		return ""
+	}
+	payload := struct {
+		CIK      int    `json:"cik"`
+		Currency string `json:"currency"`
+		Taxonomy string `json:"taxonomy"`
+		Years    []Year `json:"years"`
+		TTM      []Year `json:"ttm,omitempty"`
+	}{
+		CIK:      c.CIK,
+		Currency: c.Currency,
+		Taxonomy: c.Taxonomy,
+		Years:    c.Years,
+		TTM:      c.TTM,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 
 func F(v float64) *float64 { return &v }

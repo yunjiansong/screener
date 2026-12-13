@@ -34,10 +34,14 @@ const ppDiff = (d: number) => `${d >= 0 ? "高出" : "低于"} 5 年常态 ${Mat
 const sgn = (x: number, d = 0) => `${x >= 0 ? "+" : ""}${pct(x, d)}`;
 const ratioWord = (r: number) => (r >= 2 ? `放大至 ${r.toFixed(1)} 倍` : r >= 1.06 ? `升温 +${Math.round((r - 1) * 100)}%` : r <= 0.94 ? `降温 −${Math.round((1 - r) * 100)}%` : "基本持平");
 
-function metricOf(e: Evaluation, name: string): Metric | undefined {
+function metricOf(e: Evaluation, key: string, fallbackName: string): Metric | undefined {
   for (const g of e.analysis?.groups ?? []) {
-    const m = g.metrics.find((x) => x.name === name);
-    if (m) return m;
+    const byKey = g.metrics.find((x) => x.key === key);
+    if (byKey) return byKey;
+  }
+  for (const g of e.analysis?.groups ?? []) {
+    const byName = g.metrics.find((x) => !x.key && x.name === fallbackName);
+    if (byName) return byName;
   }
 }
 
@@ -103,17 +107,20 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
   {
     let s = 0, m = 0;
     const ev: string[] = [];
+    if(last?.netCashQoQ!=null && last.netCashQoQ < -0.1){s++;ev.push(`净现金单季变化 ${pct(last.netCashQoQ,1)}`)}
+    const growth=metricOf(e,"debt_2y_growth","有息负债两年增幅");
+    if(growth?.value!=null && growth.value>=1){s++;ev.push(`${growth.asOf} 有息负债两年增长 ${pct(growth.value,1)}`)}
     const z = e.analysis?.zscore;
     if (z) {
       if (z.zone === "distress") s++; else if (z.zone === "grey") m++;
       ev.push(`Altman Z ${z.value.toFixed(2)}（${z.zone === "safe" ? "安全区" : z.zone === "grey" ? "灰色区" : "困境区"}）`);
     }
-    const nd = metricOf(e, "净债务 / EBITDA")?.value;
+    const nd = metricOf(e, "net_debt_to_ebitda", "净债务 / EBITDA")?.value;
     if (nd != null) {
       if (nd > 3) s++; else if (nd > 2) m++;
-      ev.push(nd < 0 ? "净现金" : `净债务 / EBITDA ${nd.toFixed(1)}x`);
+      ev.push(nd < 0 ? "净现金状态（净债务为负）" : `净债务 / EBITDA ${nd.toFixed(1)}x`);
     }
-    const ic = metricOf(e, "利息保障倍数")?.value;
+    const ic = metricOf(e, "interest_coverage", "利息保障倍数")?.value;
     if (ic != null && ic < 8) {
       if (ic < 3) s++; else m++;
       ev.push(`利息保障倍数 ${ic.toFixed(1)}x`);
@@ -131,22 +138,22 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
   {
     let s = 0, m = 0;
     const ev: string[] = [];
-    const acc = metricOf(e, "应计比率")?.value;
+    const acc = metricOf(e, "accrual_ratio", "应计比率")?.value;
     if (acc != null) {
       if (acc > 0.1) s++; else if (acc > 0.05) m++;
       ev.push(`应计比率 ${pct(acc, 1)}${acc > 0.05 ? "（利润里现金成分偏低）" : ""}`);
     }
-    const conv = metricOf(e, "FCF / 净利润")?.value;
+    const conv = last?.dataIssue ? null : metricOf(e, "fcf_to_net_income", "FCF / 净利润")?.value;
     if (conv != null) {
       if (conv < 0.5) s++; else if (conv < 0.7) m++;
       ev.push(`FCF / 净利润 ${pct(conv)}`);
     }
-    const sbc = metricOf(e, "股权激励 / 收入")?.value;
+    const sbc = metricOf(e, "sbc_to_revenue", "股权激励 / 收入")?.value;
     if (sbc != null && sbc > 0.05) {
       if (sbc > 0.1) s++; else m++;
       ev.push(`股权激励占收入 ${pct(sbc, 1)}，FCF 没扣这部分成本`);
     }
-    const dso = metricOf(e, "应收账款周转天数")?.series?.filter((x) => x.v != null) ?? [];
+    const dso = metricOf(e, "dso", "应收账款周转天数")?.series?.filter((x) => x.v != null) ?? [];
     if (dso.length >= 4) {
       const a = dso[dso.length - 4].v!, b = dso[dso.length - 1].v!;
       if (a > 0 && b / a > 1.3) {
@@ -161,8 +168,8 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
 
   // 5. dilution
   {
-    const outstanding = metricOf(e, "期末在外股数同比")?.value;
-    const yoy = outstanding ?? metricOf(e, "加权平均股数同比（近似）")?.value;
+    const outstanding = metricOf(e, "shares_outstanding_yoy", "期末在外股数同比")?.value;
+    const yoy = outstanding ?? metricOf(e, "shares_weighted_yoy", "加权平均股数同比（近似）")?.value;
     const five = q.shareChange;
     let s = 0, m = 0;
     if (yoy != null) { if (yoy > 0.03) s++; else if (yoy > 0.01) m++; }
@@ -198,7 +205,7 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
       level,
       evidence: [
         rev && h != null && `收入增速从 5 年年均 ${pct(h, 1)} 降到最近一年 ${sgn(rev.g, 1)}`,
-        dcf && `现价隐含 FCF 增速 ${sgn(dcf.impliedGrowth, 1)} / 年，过去 5 年 FCF ${dcf.histFcf != null ? sgn(dcf.histFcf, 1) : "—"} / 年`,
+        dcf?.impliedGrowth != null && `现价隐含 FCF 增速 ${sgn(dcf.impliedGrowth, 1)} / 年，过去 5 年 FCF ${dcf.histFcf != null ? sgn(dcf.histFcf, 1) : "—"} / 年`,
       ],
     });
   }
@@ -231,7 +238,7 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
   // 9 / 10. industry-wide vs company-specific: relative to peers
   {
     const med = peers?.available ? peers.median?.drawdown : null;
-    const dd = v?.drawdown;
+    const dd = e.quote?.drawdown ?? v?.drawdown;
     const grp = peers?.group ? `${peers.level === "sector" ? "板块" : "行业"} ${peers.group}，${peers.count} 家` : "";
     if (med != null && dd != null) {
       const gap = dd - med;
@@ -243,7 +250,7 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
       add({
         key: "company", label: "公司特有问题", kind: "neutral", method: "同业相对表现（比同行多跌多少）",
         level: gap <= -0.25 ? "high" : gap <= -0.15 ? "medium" : "low",
-        evidence: [gap < 0 ? `较同行中位额外多跌 ${((-gap) * 100).toFixed(0)} 个百分点${gap <= -0.15 ? "，明显跑输同行，需重点排查自身隐患" : ""}` : `回撤幅度小于同行中位 ${((gap) * 100).toFixed(0)} 个百分点，抗跌性优于同行`],
+        evidence: [Math.abs(gap) < 0.005 ? "回撤幅度与同行中位基本持平" : gap < 0 ? `较同行中位额外多跌 ${((-gap) * 100).toFixed(0)} 个百分点${gap <= -0.15 ? "，明显跑输同行，需重点排查自身隐患" : ""}` : `回撤幅度小于同行中位 ${((gap) * 100).toFixed(0)} 个百分点，抗跌性优于同行`],
       });
     } else {
       for (const [key, label, kind] of [["industry", "行业 / 板块整体下跌", "repair"], ["company", "公司特有问题", "neutral"]] as const)
@@ -254,14 +261,16 @@ export function hypotheses(e: Evaluation, peers: Peers | null, profile: Profile 
   // 11. one-off / external event: China ADR discount, legal / regulatory words in recent news
   {
     const china = ["CNY", "HKD"].includes(e.currency);
+    const newsError = profile?.errors?.some(reason => reason.startsWith("新闻"));
     const news = (profile?.news ?? []).filter((n) => EVENT_WORDS.test(`${n.title} ${n.titleEn ?? ""}`)).slice(0, 2);
     add({
       key: "event", label: "一次性 / 外部事件", kind: "repair", method: "新闻关键词（诉讼、监管、关税、召回…）+ 地缘折价",
-      level: news.length >= 2 || (china && news.length) ? "high" : news.length || china ? "medium" : profile ? "low" : "unknown",
+      level: news.length >= 2 || (china && news.length) ? "high" : news.length || china ? "medium" : profile && !newsError ? "low" : "unknown",
       evidence: [
         china && "中概及涉华资产：常受政策周期、地缘博弈与跨市场情绪折价影响",
         ...news.map((n) => `近期报道：${n.title}${n.move != null ? `（发布后首日 ${sgn(n.move, 1)}）` : ""}`),
-        !china && !news.length && (profile ? "近两个月新闻未见诉讼、监管调查、关税或召回等冲击词" : "新闻加载中…"),
+        newsError && "新闻获取失败，暂无法排查近期事件。",
+        !newsError && !china && !news.length && (profile ? "近两个月新闻未见诉讼、监管调查、关税或召回等冲击词" : "新闻加载中…"),
       ],
     });
   }

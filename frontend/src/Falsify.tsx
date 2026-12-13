@@ -2,7 +2,13 @@ import { useEffect, useState } from "react";
 import { FalsifyRule, MetricDef, api } from "./api";
 
 let defsCache: Promise<MetricDef[]> | null = null;
-const loadDefs = () => (defsCache ??= api.falsifyMetrics());
+export const loadDefs = () => (defsCache ??= api.falsifyMetrics().then(defs => {
+  if (!defs?.length) throw new Error("指标列表为空");
+  return defs;
+}).catch(error => {
+  defsCache = null;
+  throw error;
+}));
 
 const ops: FalsifyRule["op"][] = ["<", "<=", ">", ">="];
 const opLabel = { "<": "低于", "<=": "≤", ">": "高于", ">=": "≥" } as const;
@@ -12,9 +18,19 @@ const unit = (f?: MetricDef["Format"]) => (f === "pct" ? "%" : f === "usd" ? "$"
 // and stored as fractions.
 export function FalsifyRules({ rules, onChange }: { rules: FalsifyRule[]; onChange: (r: FalsifyRule[]) => void }) {
   const [defs, setDefs] = useState<MetricDef[]>([]);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [editing, setEditing] = useState<{ index: number; text: string } | null>(null);
   useEffect(() => {
-    loadDefs().then(setDefs).catch(() => {});
-  }, []);
+    let active = true;
+    setFailed(false);
+    loadDefs().then(items => { if (active) setDefs(items); }).catch(() => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, [attempt]);
+  // Never expose stored fractions as editable thresholds while units are unknown.
+  if (!defs.length) return <div className="frules" role="status">
+    {failed ? <>证伪指标加载失败。<button className="link" onClick={() => setAttempt(n => n + 1)}>重试</button></> : "正在加载证伪指标…"}
+  </div>;
   const def = (k: string) => defs.find((d) => d.Key === k);
   const toInput = (r: FalsifyRule) => (def(r.metric)?.Format === "pct" ? +(r.value * 100).toFixed(4) : r.value);
   const fromInput = (metric: string, v: number) => (def(metric)?.Format === "pct" ? v / 100 : v);
@@ -36,8 +52,15 @@ export function FalsifyRules({ rules, onChange }: { rules: FalsifyRule[]; onChan
           </select>
           <span className="with-unit">
             {unit(def(r.metric)?.Format) === "$" && <i>$</i>}
-            <input type="number" step="any" value={toInput(r)} aria-label="阈值"
-              onChange={(e) => set(i, { ...r, value: fromInput(r.metric, Number(e.target.value)) })} />
+            <input type="number" step="any" value={editing?.index === i ? editing.text : toInput(r)} aria-label="阈值"
+              placeholder={String(toInput(r))}
+              onBlur={() => setEditing(null)}
+              onChange={(e) => {
+                const { value, valueAsNumber } = e.currentTarget;
+                setEditing({ index: i, text: value });
+                // A cleared field or a leading minus is an unfinished edit, not zero.
+                if (Number.isFinite(valueAsNumber)) set(i, { ...r, value: fromInput(r.metric, valueAsNumber) });
+              }} />
             {unit(def(r.metric)?.Format) === "%" && <i>%</i>}
           </span>
           <button className="link danger" onClick={() => onChange(rules.filter((_, k) => k !== i))} aria-label="删除这条">✕</button>

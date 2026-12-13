@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Profile, fetchProfile, money } from "./api";
+import { Profile, fetchProfile, type Year } from "./api";
+import { RevenueBreakdown } from "./RevenueBreakdown";
 
 export function useProfile(ticker: string) {
   const [p, setP] = useState<Profile | null>(null);
@@ -22,10 +23,9 @@ const loadingText = "正在拉取 SEC 年报与维基百科…（首次 10–30 
 
 // Overview: what the company does (translated business section of the latest annual
 // report, plus a Chinese Wikipedia intro) and where revenue comes from.
-export function CompanyProfile({ profile, error, fx, defaultOpen = false }: { profile: Profile | null; error: string; defaultOpen?: boolean; fx?: number }) {
+export function CompanyProfile({ profile, error, fx, annual, defaultOpen = false }: { annual?: Year; profile: Profile | null; error: string; defaultOpen?: boolean; fx?: number }) {
   const [open, setOpen] = useState(defaultOpen);
   const [original, setOriginal] = useState(false);
-  const [kind, setKind] = useState(0);
   const head = (sub: string) => (
     <button className="collapse-head" aria-expanded={open} onClick={() => setOpen(!open)}>
       <span>
@@ -38,25 +38,23 @@ export function CompanyProfile({ profile, error, fx, defaultOpen = false }: { pr
   if (error) return <div className="card">{head("")}<p className="profile-loading">公司概况获取失败：{error}</p></div>;
   if (!profile) return <div className="card">{head("")}<p className="profile-loading">{loadingText}</p></div>;
   const { overview: ov, wiki, revenue: rv } = profile;
-  const breakdowns = rv?.breakdowns ?? [];
-  const b = breakdowns[Math.min(kind, breakdowns.length - 1)];
-  const partErrors = (profile.errors ?? []).filter((e) => !e.startsWith("新闻"));
+  const partErrors = (profile.errors ?? []).filter(e => /^(公司背景|业务介绍|维基百科|收入构成|年报)/.test(e));
   return (
     <div className="card">
       {head(ov ? `${ov.form} 业务章节${defaultOpen ? "" : " · 默认折叠"}` : "")}
       <div className="profile">
         <p className="summary">{profile.summary || "没有找到业务简介。"}</p>
-        {profile.background && <Background b={profile.background} />}
+        {profile.background && <Background b={{...profile.background,text:profile.background.text.replace(profile.summary,"")}} />}
         {open && (
           <>
-            {wiki && !profile.summary.startsWith(wiki.text.slice(0, 20)) && (
+            {wiki && wiki.text.replace(profile.summary, "").trim() && (
               <p className="wiki">
-                {wiki.text} <a href={wiki.url} target="_blank" rel="noreferrer" className="small">维基百科</a>
+                {wiki.text.replace(profile.summary, "")} <a href={wiki.url} target="_blank" rel="noreferrer" className="small">维基百科</a>
               </p>
             )}
             {ov && (
               <div className="overview">
-                {(original ? ov.original : ov.text).split("\n").map((para, i) => (
+                {(original ? ov.original : ov.text.replace(profile.summary, "")).split("\n").map((para, i) => (
                   <p key={i}>{para}</p>
                 ))}
                 <div className="row-links">
@@ -65,41 +63,7 @@ export function CompanyProfile({ profile, error, fx, defaultOpen = false }: { pr
                 </div>
               </div>
             )}
-            <div className="rev">
-              <div className="rev-head">
-                <b>收入构成</b>
-                {rv && <span className="muted small">财年截至 {rv.periodEnd} · 总收入 {money(rv.total, rv.currency, fx)} · 来自 XBRL{rv.currency !== "USD" && rv.currency !== "CNY" && rv.currency !== "RMB" && fx && fx > 0 ? ` · 按筛选时汇率 1 美元 = ${fx} ${rv.currency} 折算` : ""}</span>}
-                {breakdowns.length > 1 && (
-                  <div className="seg" role="tablist" aria-label="收入拆分口径">
-                    {breakdowns.map((x, i) => (
-                      <button key={x.kind} role="tab" aria-selected={b === x} className={b === x ? "on" : ""} onClick={() => setKind(i)}>
-                        {x.title}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-              {b ? (
-                <>
-                  <div className="rev-rows">
-                    {b.items.map((s) => (
-                      <div key={s.nameEn} className="rev-row" title={`${s.nameEn}：${money(s.value, rv!.currency, fx)}，占总收入 ${(s.share * 100).toFixed(1)}%`}>
-                        <span className="rname">
-                          {s.name}
-                          {s.name !== s.nameEn && <small>{s.nameEn}</small>}
-                        </span>
-                        <span className="rbar"><i style={{ width: `${Math.min(100, s.share * 100)}%` }} /></span>
-                        <span className="rval">{money(s.value, rv!.currency, fx)}</span>
-                        <span className="rshare">{(s.share * 100).toFixed(1)}%</span>
-                      </div>
-                    ))}
-                  </div>
-                  {b.overlap && <p className="small muted">年报分项含重叠小计，仅保留互不重叠的前 3 项，其余并入「其他」。</p>}
-                </>
-              ) : (
-                <p className="muted small">{rv ? "年报 XBRL 未按分部/产品/地区拆收入。" : "无收入拆分数据。"}</p>
-              )}
-            </div>
+            <RevenueBreakdown revenue={rv} fx={fx} annual={annual} />
             {partErrors.length > 0 && <p className="small muted">部分内容未取到：{partErrors.join("；")}</p>}
           </>
         )}
@@ -173,7 +137,7 @@ export function News({ profile, error }: { profile: Profile | null; error: strin
       </div>
       {!profile && !error && <p className="profile-loading">正在获取新闻…（首次约 10–30 秒）</p>}
       {error && <p className="profile-loading">新闻获取失败：{error}</p>}
-      {profile && !items.length && <p className="profile-loading">{filter === "move" ? "近 60 天没有首个交易日涨跌幅 ≥5% 的新闻" : newsErr ?? "近 60 天没有找到相关报道"}</p>}
+      {profile && !items.length && <p className="profile-loading">{newsErr ?? (filter === "move" ? "近 60 天没有首个交易日涨跌幅 ≥5% 的新闻" : "近 60 天没有找到相关报道")}</p>}
       <div className="news">
         {(more ? items : items.slice(0, 8)).map((n) => (
           <a key={n.link} href={n.link} target="_blank" rel="noreferrer" title={n.titleEn}>

@@ -16,12 +16,15 @@ import (
 )
 
 type Revenue struct {
-	PeriodEnd  string      `json:"periodEnd"`
-	Currency   string      `json:"currency"`
-	Total      float64     `json:"total"`
-	Breakdowns []Breakdown `json:"breakdowns"`
-	Form       string      `json:"form"`
-	URL        string      `json:"url"`
+	ConsolidatedOperatingIncome *float64           `json:"consolidatedOperatingIncome"`
+	ProfitConcept               string             `json:"profitConcept,omitempty"`
+	SegmentProfit               map[string]float64 `json:"segmentOperatingIncome,omitempty"`
+	PeriodEnd                   string             `json:"periodEnd"`
+	Currency                    string             `json:"currency"`
+	Total                       float64            `json:"total"`
+	Breakdowns                  []Breakdown        `json:"breakdowns"`
+	Form                        string             `json:"form"`
+	URL                         string             `json:"url"`
 }
 
 type Breakdown struct {
@@ -32,10 +35,11 @@ type Breakdown struct {
 }
 
 type Segment struct {
-	Name   string  `json:"name"`   // Chinese when translation worked
-	NameEn string  `json:"nameEn"` // as labeled in the filing
-	Value  float64 `json:"value"`
-	Share  float64 `json:"share"` // of total revenue
+	OperatingProfit *float64 `json:"operatingProfit,omitempty"`
+	Name            string   `json:"name"`   // Chinese when translation worked
+	NameEn          string   `json:"nameEn"` // as labeled in the filing
+	Value           float64  `json:"value"`
+	Share           float64  `json:"share"` // of total revenue
 }
 
 var revenueConcepts = map[string]bool{
@@ -109,7 +113,7 @@ func parseInstance(r io.Reader) (map[string]*xcontext, map[string]string, []xfac
 				curUnit = attr("id")
 			default:
 				ns := t.Name.Space
-				if revenueConcepts[t.Name.Local] && (strings.Contains(ns, "us-gaap") || strings.Contains(ns, "ifrs")) && attr("contextRef") != "" {
+				if (revenueConcepts[t.Name.Local] || profitConcept(t.Name.Local)) && (strings.Contains(ns, "us-gaap") || strings.Contains(ns, "ifrs")) && attr("contextRef") != "" {
 					inFact = &xfact{concept: t.Name.Local, ctx: attr("contextRef"), unit: attr("unitRef")}
 				}
 			}
@@ -152,6 +156,10 @@ func parseInstance(r io.Reader) (map[string]*xcontext, map[string]string, []xfac
 	return ctxs, units, facts, nil
 }
 
+func profitConcept(s string) bool {
+	return s == "OperatingIncomeLoss" || s == "ProfitLossFromOperatingActivities" || s == "SegmentProfitLoss"
+}
+
 func days(start, end string) int {
 	a, err1 := time.Parse(time.DateOnly, start)
 	b, err2 := time.Parse(time.DateOnly, end)
@@ -178,6 +186,19 @@ func axisMember(c *xcontext, names []string) string {
 		}
 	}
 	return member
+}
+
+// SegmentProfits returns the annual filing figures saved alongside an L4 judgement.
+func SegmentProfits(ctx context.Context, c Clients, cik int) map[string]float64 {
+	f, err := latestAnnual(ctx, c.SEC, cik)
+	if err != nil {
+		return nil
+	}
+	rv, err := revenue(ctx, c, f)
+	if err != nil || rv == nil {
+		return nil
+	}
+	return rv.SegmentProfit
 }
 
 func revenue(ctx context.Context, c Clients, f *filing) (*Revenue, error) {
@@ -220,25 +241,49 @@ func revenue(ctx context.Context, c Clients, f *filing) (*Revenue, error) {
 
 	// The fiscal year: latest end date among undimensioned annual revenue facts.
 	rv := &Revenue{Form: f.Form, URL: f.dir()}
+	var periodStart string
 	for _, fc := range facts {
 		cx := ctxs[fc.ctx]
-		if cx == nil || len(cx.dims) > 0 || days(cx.start, cx.end) < 340 || days(cx.start, cx.end) > 380 {
+		if !revenueConcepts[fc.concept] || cx == nil || len(cx.dims) > 0 || days(cx.start, cx.end) < 340 || days(cx.start, cx.end) > 380 {
 			continue
 		}
 		if cx.end > rv.PeriodEnd || (cx.end == rv.PeriodEnd && fc.value > rv.Total) {
-			rv.PeriodEnd, rv.Total, rv.Currency = cx.end, fc.value, units[fc.unit]
+			periodStart, rv.PeriodEnd, rv.Total, rv.Currency = cx.start, cx.end, fc.value, units[fc.unit]
 		}
 	}
 	if rv.Total <= 0 {
 		return nil, fmt.Errorf("年报 XBRL 中没有年度收入")
 	}
 
+	for _, tag := range []string{"OperatingIncomeLoss", "ProfitLossFromOperatingActivities", "SegmentProfitLoss"} {
+		var consolidated *float64
+		for _, fc := range facts {
+			cx := ctxs[fc.ctx]
+			if fc.concept != tag || cx == nil || cx.start != periodStart || cx.end != rv.PeriodEnd || units[fc.unit] != rv.Currency {
+				continue
+			}
+			if len(cx.dims) == 0 && tag != "SegmentProfitLoss" {
+				consolidated = &fc.value
+			}
+			if member := axisMember(cx, axes[0].names); member != "" {
+				if rv.SegmentProfit == nil {
+					rv.SegmentProfit = map[string]float64{}
+				}
+				rv.SegmentProfit[member] = fc.value
+			}
+		}
+		if len(rv.SegmentProfit) > 0 {
+			rv.ProfitConcept = tag
+			rv.ConsolidatedOperatingIncome = consolidated
+			break
+		}
+	}
 	var all []*Breakdown
 	for _, ax := range axes {
 		vals := map[string]float64{}
 		for _, fc := range facts {
 			cx := ctxs[fc.ctx]
-			if cx == nil || cx.end != rv.PeriodEnd || days(cx.start, cx.end) < 340 || units[fc.unit] != rv.Currency {
+			if !revenueConcepts[fc.concept] || cx == nil || cx.start != periodStart || cx.end != rv.PeriodEnd || units[fc.unit] != rv.Currency {
 				continue
 			}
 			if m := axisMember(cx, ax.names); m != "" && fc.value > vals[m] {
@@ -247,10 +292,15 @@ func revenue(ctx context.Context, c Clients, f *filing) (*Revenue, error) {
 		}
 		b := &Breakdown{Kind: ax.kind, Title: ax.title}
 		for m, v := range vals {
-			if v <= 0 || v >= rv.Total*0.999 {
+			name := strings.ToLower(m)
+			if strings.Contains(name, "elimination") || strings.Contains(name, "subtotal") || strings.Contains(name, "consolidated") || v <= 0 || (ax.kind != "segment" && v >= rv.Total*0.999) {
 				continue // aggregates restate the total
 			}
-			b.Items = append(b.Items, Segment{NameEn: m, Value: v, Share: v / rv.Total})
+			item := Segment{NameEn: m, Value: v, Share: v / rv.Total}
+			if profit, ok := rv.SegmentProfit[m]; ok && ax.kind == "segment" {
+				item.OperatingProfit = &profit
+			}
+			b.Items = append(b.Items, item)
 		}
 		if len(b.Items) < 2 {
 			continue
@@ -265,9 +315,9 @@ func revenue(ctx context.Context, c Clients, f *filing) (*Revenue, error) {
 	names := memberLabels(ctx, c, f, labels)
 	var en []string
 	for _, b := range all {
-		for i := range b.Items {
-			b.Items[i].NameEn = labelFor(b.Items[i].NameEn, names)
-			en = append(en, b.Items[i].NameEn)
+		for i, label := range breakdownLabels(b, names) {
+			b.Items[i].NameEn = label
+			en = append(en, label)
 		}
 	}
 	zh := en
@@ -282,7 +332,10 @@ func revenue(ctx context.Context, c Clients, f *filing) (*Revenue, error) {
 			b.Items[i].Name = strings.TrimSpace(zh[k])
 			k++
 		}
-		b.Items = fitTotal(dedupe(b.Items), rv.Total, &b.Overlap)
+		b.Items = dedupe(b.Items)
+		if b.Kind != "segment" {
+			b.Items = fitTotal(b.Items, rv.Total, &b.Overlap)
+		}
 		if len(b.Items) >= 2 {
 			rv.Breakdowns = append(rv.Breakdowns, *b)
 		}
@@ -290,9 +343,11 @@ func revenue(ctx context.Context, c Clients, f *filing) (*Revenue, error) {
 	return rv, nil
 }
 
-// memberLabels maps element ids (prefix_Local) to their standard label from the label linkbase.
-func memberLabels(ctx context.Context, c Clients, f *filing, file string) map[string]string {
-	out := map[string]string{}
+type memberLabel struct{ terse, standard, verbose string }
+
+// A linkbase can assign multiple roles to the same label resource.
+func memberLabels(ctx context.Context, c Clients, f *filing, file string) map[string]memberLabel {
+	out := map[string]memberLabel{}
 	if file == "" {
 		return out
 	}
@@ -300,8 +355,8 @@ func memberLabels(ctx context.Context, c Clients, f *filing, file string) map[st
 	if err != nil {
 		return out
 	}
-	locs := map[string]string{}   // xlink:label -> element id
-	texts := map[string]string{}  // xlink:label -> text (standard/terse roles only)
+	locs := map[string]string{} // xlink:label -> element id
+	texts := map[string]memberLabel{}
 	arcs := map[string][]string{} // loc label -> resource labels
 	dec := xml.NewDecoder(bytes.NewReader(body))
 	dec.Strict = false
@@ -335,18 +390,24 @@ func memberLabels(ctx context.Context, c Clients, f *filing, file string) map[st
 			text += string(t)
 		case xml.EndElement:
 			if t.Name.Local == "label" && curLabel != "" {
-				if strings.HasSuffix(curRole, "/terseLabel") || (strings.HasSuffix(curRole, "/label") && texts[curLabel] == "") {
-					texts[curLabel] = strings.TrimSpace(text)
+				l := texts[curLabel]
+				switch curRole[strings.LastIndexByte(curRole, '/')+1:] {
+				case "terseLabel":
+					l.terse = strings.TrimSpace(text)
+				case "label":
+					l.standard = strings.TrimSpace(text)
+				case "verboseLabel":
+					l.verbose = strings.TrimSpace(text)
 				}
+				texts[curLabel] = l
 				curLabel = ""
 			}
 		}
 	}
 	for loc, id := range locs {
 		for _, to := range arcs[loc] {
-			if s := texts[to]; s != "" {
-				out[id] = s
-			}
+			l, v := out[id], texts[to]
+			out[id] = memberLabel{cmp.Or(v.terse, l.terse), cmp.Or(v.standard, l.standard), cmp.Or(v.verbose, l.verbose)}
 		}
 	}
 	return out
@@ -357,8 +418,9 @@ var (
 	reCamel        = regexp.MustCompile(`([a-z0-9])([A-Z])`)
 )
 
-func labelFor(qname string, labels map[string]string) string {
-	if s := labels[strings.Replace(qname, ":", "_", 1)]; s != "" {
+func labelFor(qname string, labels map[string]memberLabel) string {
+	l := labels[strings.Replace(qname, ":", "_", 1)]
+	if s := cmp.Or(l.terse, l.standard); s != "" {
 		return reMemberSuffix.ReplaceAllString(s, "")
 	}
 	name := strings.TrimSuffix(local(qname), "Member")
@@ -370,13 +432,54 @@ func labelFor(qname string, labels map[string]string) string {
 
 var reNameKey = regexp.MustCompile(`[^a-z0-9]+`)
 
+func nameKey(name string) string { return reNameKey.ReplaceAllString(strings.ToLower(name), "") }
+
+// Some issuers reuse a narrower region's terse label for a country total.
+// Resolve the collision while the geography QNames are still available.
+func breakdownLabels(b *Breakdown, labels map[string]memberLabel) []string {
+	names := make([]string, len(b.Items))
+	for i, item := range b.Items {
+		names[i] = labelFor(item.NameEn, labels)
+	}
+	if b.Kind != "geo" {
+		return names
+	}
+	for i, country := range b.Items {
+		if !strings.HasPrefix(country.NameEn, "country:") {
+			continue
+		}
+		key := nameKey(names[i])
+		for j, part := range b.Items {
+			if part.Value >= country.Value || strings.HasPrefix(part.NameEn, "country:") || key == "" || nameKey(names[j]) != key {
+				continue
+			}
+			// Without an independently reported remainder and an alternate
+			// filing label, display the ISO code rather than inferring scope.
+			names[i] = local(country.NameEn)
+			if slices.ContainsFunc(b.Items, func(other Segment) bool {
+				return other.NameEn != part.NameEn && other.Value+part.Value == country.Value
+			}) {
+				l := labels[strings.Replace(country.NameEn, ":", "_", 1)]
+				for _, alt := range []string{l.verbose, l.standard} {
+					if alt = reMemberSuffix.ReplaceAllString(alt, ""); alt != "" && nameKey(alt) != key {
+						names[i] = alt
+						break
+					}
+				}
+			}
+			break
+		}
+	}
+	return names
+}
+
 // dedupe merges members whose labels differ only in case or punctuation
 // ("Other Countries" / "Other countries"); they restate the same amount, so keep the larger.
 func dedupe(items []Segment) []Segment {
 	idx := map[string]int{}
 	var out []Segment
 	for _, it := range items {
-		key := reNameKey.ReplaceAllString(strings.ToLower(it.NameEn), "")
+		key := nameKey(it.NameEn)
 		if i, ok := idx[key]; ok {
 			if it.Value > out[i].Value {
 				out[i] = it

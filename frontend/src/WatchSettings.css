@@ -1,0 +1,147 @@
+.page.watch-settings {
+  width: 100%;
+  max-width: 1120px;
+}
+
+.watch-settings fieldset,
+.watchlist fieldset {
+  margin: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.watch-settings .rule-error,
+.watchlist .rule-error {
+  color: var(--bad-ink);
+}
+
+.watch-settings .frm input:invalid,
+.watch-settings input[aria-invalid=true],
+.watchlist input[aria-invalid=true] {
+  border-color: var(--bad);
+}
+
+.watch-settings .delivery-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 24px;
+}
+
+.watch-settings .settings-wide {
+  grid-column: 1 / -1;
+}
+
+.watch-settings .form p {
+  margin: 0;
+}
+
+.watch-settings .row-links {
+  flex-wrap: wrap;
+}
+
+.watchlist .table {
+  container-type: inline-size;
+}
+
+.watchlist .table .inner {
+  min-width: 0;
+}
+
+.watchlist .wrow {
+  grid-template-columns: minmax(160px, 1.6fr) 82px 60px 76px 78px 66px 64px 105px 112px minmax(190px, 2fr) 106px;
+  column-gap: 10px;
+}
+
+.watchlist .wrow.trow {
+  padding-block: 12px;
+}
+
+.watchlist .co .top b {
+  flex: none;
+  white-space: nowrap;
+}
+
+.watchlist .co .top span {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.watchlist .chip,
+.watchlist .banner {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+@container (max-width: 1240px) {
+  .watchlist .wrow.thead { display: none; }
+  .watchlist .wrow.trow {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    padding: 16px;
+    gap: 12px;
+  }
+  .watchlist .co { grid-column: span 4; }
+  .watchlist .actions-inline { grid-column: -3 / -1; grid-row: 1; }
+  .watchlist .wrow .r { text-align: left; }
+  .watchlist .wrow [data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 12px;
+    color: var(--ink-4);
+    margin-bottom: 4px;
+  }
+  .watchlist .watch-verdict,
+  .watchlist .watch-ai { grid-column: span 3; }
+  .watchlist .clues { grid-column: 1 / -1; }
+  .watchlist .clues:empty { display: none; }
+}
+
+@container (max-width: 600px) {
+  .watchlist .wrow.trow {
+    padding-inline: 12px;
+    gap: 12px 6px;
+    overflow-wrap: anywhere;
+  }
+  .watchlist .co { grid-column: span 3; }
+  .watchlist .actions-inline { grid-column: -4 / -1; }
+  .watchlist .wrow .r { grid-column: span 2; }
+  .watchlist .wedit { padding: 12px; }
+  .watchlist .rules { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 640px) {
+  .watch-settings .delivery-fields,
+  .watch-settings .rules {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .watch-settings .frm.inline > :last-child {
+    width: min(55%, 200px);
+  }
+
+  .watch-settings .logrow {
+    grid-template-columns: 1fr auto;
+    gap: 4px 12px;
+    overflow-wrap: anywhere;
+  }
+
+  .watch-settings .logrow > :nth-child(3) {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 470px) {
+  .watch-settings > .section-tab-list { gap: 0; }
+  .watch-settings > .section-tab-list > [role="tab"] {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding-inline: 3px;
+    font-size: 12px;
+    white-space: normal;
+    text-wrap: balance;
+  }
+}
+@media (max-width: 360px) {
+  .watch-settings > .section-tab-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .watch-settings > .section-tab-list > [role="tab"] { min-height: 36px; }
+  .watch-settings > .section-tab-list > [aria-selected="true"] { background: var(--hover); }
+}

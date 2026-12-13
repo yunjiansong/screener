@@ -84,16 +84,18 @@ func (s *Store) Watchlist() ([]WatchItem, error) {
 }
 
 func (s *Store) WatchItem(cik int) (*WatchItem, error) {
-	items, err := s.Watchlist()
+	var w WatchItem
+	var rules, snap string
+	err := s.db.QueryRow(`SELECT cik,ticker,name,added_at,base_stage,rules_json,snapshot_json,scanned_at FROM watchlist WHERE cik=?`, cik).
+		Scan(&w.CIK, &w.Ticker, &w.Name, &w.AddedAt, &w.BaseStage, &rules, &snap, &w.ScannedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	for _, w := range items {
-		if w.CIK == cik {
-			return &w, nil
-		}
-	}
-	return nil, nil
+	w.Rules, w.Snapshot = json.RawMessage(rules), json.RawMessage(snap)
+	return &w, nil
 }
 
 // AddWatch inserts the company if absent (keeping existing rules); rules, when non-nil, replace the overrides.

@@ -1,0 +1,341 @@
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: warning
+ipv6: true
+tcp-concurrent: true
+unified-delay: true
+find-process-mode: "off"
+
+profile:
+  store-selected: true
+
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-range6: fdfe:dcba:9876::/64
+
+  fake-ip-filter:
+    - "*.lan"
+    - "+.local"
+    - "+.msftconnecttest.com"
+    - "+.msftncsi.com"
+    - "localhost.ptlogin2.qq.com"
+
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+
+  nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+
+  proxy-server-nameserver:
+    - 223.5.5.5
+
+  nameserver-policy:
+    "rule-set:gfwlist": "https://1.1.1.1/dns-query#Proxy"
+
+    # Google
+    "+.google.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.googleapis.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.gstatic.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.googleusercontent.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.google.dev": "https://1.1.1.1/dns-query#Proxy"
+
+    # 出口 IP 查询
+    "+.myip.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.ip.sb": "https://1.1.1.1/dns-query#Proxy"
+    "+.ipify.org": "https://1.1.1.1/dns-query#Proxy"
+    "+.ipinfo.io": "https://1.1.1.1/dns-query#Proxy"
+    "+.ifconfig.me": "https://1.1.1.1/dns-query#Proxy"
+    "+.icanhazip.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.ipapi.co": "https://1.1.1.1/dns-query#Proxy"
+    "+.ip-api.com": "https://1.1.1.1/dns-query#Proxy"
+
+    # AI 服务
+    "+.openai.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.chatgpt.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.oaistatic.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.oaiusercontent.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.sora.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.anthropic.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.claude.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.claude.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.claudeusercontent.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.deepmind.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.deepmind.google": "https://1.1.1.1/dns-query#Proxy"
+    "+.notebooklm.google": "https://1.1.1.1/dns-query#Proxy"
+    "+.perplexity.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.pplx.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.x.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.grok.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.copilot.microsoft.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.bing.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.bingapis.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.githubcopilot.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.cursor.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.cursor.sh": "https://1.1.1.1/dns-query#Proxy"
+    "+.cursorapi.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.huggingface.co": "https://1.1.1.1/dns-query#Proxy"
+    "+.hf.co": "https://1.1.1.1/dns-query#Proxy"
+    "+.openrouter.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.mistral.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.cohere.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.groq.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.poe.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.character.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.midjourney.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.elevenlabs.io": "https://1.1.1.1/dns-query#Proxy"
+    "+.suno.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.meta.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.manus.im": "https://1.1.1.1/dns-query#Proxy"
+
+rule-providers:
+  gfwlist:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/gfw.txt
+    path: ./ruleset/gfw.yaml
+    interval: 86400
+    proxy: Proxy
+
+proxies:
+  - name: 阿里云日本anytls
+    type: anytls
+    server: 8.216.109.27
+    port: 8443
+    password: qnhP7PZfrdsbGygINkp5QzXlIOAbmy8CX9rNKB0I38U
+    fingerprint: dda515be069b26e6177dfbf3a555c6219f7b794ed46d5c37f10ce336c9c29f36
+    skip-cert-verify: false
+    udp: true
+
+  - name: 阿里云日本hy2
+    type: hysteria2
+    up: 15 Mbps
+    down: 20 Mbps
+    server: 8.216.109.27
+    port: 443
+    password: z36pwOBO5CTzSXLihqdnnI_JCWnguTvcL2_NxukhnSg
+    fingerprint: d3b9168e6fed2048219585d66191b2f7b763abf4b4ac21c503cde9c3d8f528cc
+    skip-cert-verify: false
+
+  - name: 谷歌云anytls
+    type: anytls
+    server: 35.212.225.132
+    port: 8443
+    password: ee454aa1601a153d59e5860f084d9294c1bf1aeccf78c11ce2516d1f5cc1d466
+    fingerprint: 98abd897d211df60f992cf9fae626e496df056aa55c5878f25d1f56ee69d5c62
+    skip-cert-verify: false
+    udp: true
+
+  - name: 谷歌云hy2
+    type: hysteria2
+    server: 35.212.225.132
+    port: 443
+    password: 626384c51cf7dd23dbe88ccc22393293a48faccb1cadeb17600b6b226b14e0c5
+    fingerprint: 6f7e082bd53945e42ffcea2e53af88086e146b7bf34dfa6805831e02640eebe9
+    skip-cert-verify: false
+
+  - name: 阿里云美国
+    type: vless
+    server: 47.85.205.66
+    port: 443
+    uuid: 8a38810a-4020-4fb8-a3d4-e24f14231051
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: www.yahoo.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: iBBKKslRj4eAJ50_5V_k9PdNhj5l2fUBCK8HkTd-skc
+      short-id: 0f8086a7bb7d601f
+
+  - name: 腾讯云韩国hy2
+    type: hysteria2
+    server: 43.128.134.33
+    port: 443
+    password: z36pwOBO5CTzSXLihqdnnI_JCWnguTvcL2_NxukhnSg
+    sni: 43.128.134.33
+    skip-cert-verify: true
+
+  - name: 腾讯云韩国anytls
+    type: anytls
+    server: 43.128.134.33
+    port: 8443
+    password: qnhP7PZfrdsbGygINkp5QzXlIOAbmy8CX9rNKB0I38U
+    sni: 43.128.134.33
+    skip-cert-verify: true
+    udp: true
+
+  - name: 腾讯云韩国hy2-ipv6
+    type: hysteria2
+    server: 240d:c000:f05f:7300:1c22:982:a4a4:0
+    port: 443
+    password: z36pwOBO5CTzSXLihqdnnI_JCWnguTvcL2_NxukhnSg
+    fingerprint: 48b324e725674cf6d2130f85b8716ebe417e7ed7000bfae6b03b06325e977f19
+    skip-cert-verify: false
+
+  - name: 腾讯云韩国anytls-ipv6
+    type: anytls
+    server: 240d:c000:f05f:7300:1c22:982:a4a4:0
+    port: 8443
+    password: qnhP7PZfrdsbGygINkp5QzXlIOAbmy8CX9rNKB0I38U
+    fingerprint: b0f0d04f82a1d951f7360aad5a1fcf7d9c7bbfd0e9f85080b29b5fa1023790aa
+    skip-cert-verify: false
+
+  - name: oracle大阪hy2
+    type: hysteria2
+    server: "129.225.189.61"
+    port: 443
+    password: "n5GRHvUXQ3DwaCmJ4h0ExK76AicAixEjNC1TxP9WHSs"
+    sni: osaka-proxy
+    fingerprint: 22894a65f41df3f15f85838cf0c4b999ae41c96780542dac26490ccd1bc9b830
+    skip-cert-verify: false
+
+  - name: oracle大阪anytls
+    type: anytls
+    server: "129.225.189.61"
+    port: 8443
+    password: "aYJUwLbxqbF2CK1HrW65HXYRK0RgbEasenr8oKXOP90"
+    sni: osaka-proxy
+    fingerprint: 22894a65f41df3f15f85838cf0c4b999ae41c96780542dac26490ccd1bc9b830
+    skip-cert-verify: false
+    udp: true
+
+  - name: oracle大阪hy2-ipv6
+    type: hysteria2
+    server: "2603:c023:18:8800:0:c615:1656:da3e"
+    port: 443
+    password: "n5GRHvUXQ3DwaCmJ4h0ExK76AicAixEjNC1TxP9WHSs"
+    sni: osaka-proxy
+    fingerprint: 22894a65f41df3f15f85838cf0c4b999ae41c96780542dac26490ccd1bc9b830
+    skip-cert-verify: false
+
+  - name: oracle大阪anytls-ipv6
+    type: anytls
+    server: "2603:c023:18:8800:0:4769:8d95:bdd6"
+    port: 8443
+    password: "aYJUwLbxqbF2CK1HrW65HXYRK0RgbEasenr8oKXOP90"
+    sni: osaka-proxy
+    fingerprint: 22894a65f41df3f15f85838cf0c4b999ae41c96780542dac26490ccd1bc9b830
+    skip-cert-verify: false
+    udp: true
+
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "阿里云日本hy2"
+      - "阿里云日本anytls"
+      - "谷歌云anytls"
+      - "谷歌云hy2"
+      - "阿里云美国"
+      - "腾讯云韩国hy2"
+      - "腾讯云韩国anytls"
+      - "腾讯云韩国hy2-ipv6"
+      - "腾讯云韩国anytls-ipv6"
+      - "oracle大阪hy2"
+      - "oracle大阪anytls"
+      - "oracle大阪hy2-ipv6"
+      - "oracle大阪anytls-ipv6"
+
+  # 隐藏内置 GLOBAL，界面只显示一个选择列表
+  - name: "GLOBAL"
+    type: select
+    hidden: true
+    proxies:
+      - "Proxy"
+
+rules:
+  # 服务器地址及内网直连
+  - IP-CIDR,8.216.109.27/32,DIRECT,no-resolve
+  - IP-CIDR,47.85.205.66/32,DIRECT,no-resolve
+  - IP-CIDR,35.212.225.132/32,DIRECT,no-resolve
+  - IP-CIDR,43.128.134.33/32,DIRECT,no-resolve
+  - IP-CIDR6,240d:c000:f05f:7300:1c22:982:a4a4:0/128,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+
+  # Google 明确走代理，不依赖 GFWList
+  - DOMAIN-SUFFIX,google.com,Proxy
+  - DOMAIN-SUFFIX,googleapis.com,Proxy
+  - DOMAIN-SUFFIX,gstatic.com,Proxy
+  - DOMAIN-SUFFIX,googleusercontent.com,Proxy
+  - DOMAIN-SUFFIX,google.dev,Proxy
+
+  # 出口 IP 查询明确走代理
+  - DOMAIN-SUFFIX,myip.com,Proxy
+  - DOMAIN-SUFFIX,ip.sb,Proxy
+  - DOMAIN-SUFFIX,ipify.org,Proxy
+  - DOMAIN-SUFFIX,ipinfo.io,Proxy
+  - DOMAIN-SUFFIX,ifconfig.me,Proxy
+  - DOMAIN-SUFFIX,icanhazip.com,Proxy
+  - DOMAIN-SUFFIX,ipapi.co,Proxy
+  - DOMAIN-SUFFIX,ip-api.com,Proxy
+
+  # AI 服务
+  - DOMAIN-SUFFIX,openai.com,Proxy
+  - DOMAIN-SUFFIX,chatgpt.com,Proxy
+  - DOMAIN-SUFFIX,oaistatic.com,Proxy
+  - DOMAIN-SUFFIX,oaiusercontent.com,Proxy
+  - DOMAIN-SUFFIX,sora.com,Proxy
+  - DOMAIN-SUFFIX,anthropic.com,Proxy
+  - DOMAIN-SUFFIX,claude.ai,Proxy
+  - DOMAIN-SUFFIX,claude.com,Proxy
+  - DOMAIN-SUFFIX,claudeusercontent.com,Proxy
+  - DOMAIN-SUFFIX,deepmind.com,Proxy
+  - DOMAIN-SUFFIX,deepmind.google,Proxy
+  - DOMAIN-SUFFIX,notebooklm.google,Proxy
+  - DOMAIN-SUFFIX,perplexity.ai,Proxy
+  - DOMAIN-SUFFIX,pplx.ai,Proxy
+  - DOMAIN-SUFFIX,x.ai,Proxy
+  - DOMAIN-SUFFIX,grok.com,Proxy
+  - DOMAIN-SUFFIX,copilot.microsoft.com,Proxy
+  - DOMAIN-SUFFIX,bing.com,Proxy
+  - DOMAIN-SUFFIX,bingapis.com,Proxy
+  - DOMAIN-SUFFIX,githubcopilot.com,Proxy
+  - DOMAIN-SUFFIX,cursor.com,Proxy
+  - DOMAIN-SUFFIX,cursor.sh,Proxy
+  - DOMAIN-SUFFIX,cursorapi.com,Proxy
+  - DOMAIN-SUFFIX,huggingface.co,Proxy
+  - DOMAIN-SUFFIX,hf.co,Proxy
+  - DOMAIN-SUFFIX,openrouter.ai,Proxy
+  - DOMAIN-SUFFIX,mistral.ai,Proxy
+  - DOMAIN-SUFFIX,cohere.com,Proxy
+  - DOMAIN-SUFFIX,groq.com,Proxy
+  - DOMAIN-SUFFIX,poe.com,Proxy
+  - DOMAIN-SUFFIX,character.ai,Proxy
+  - DOMAIN-SUFFIX,midjourney.com,Proxy
+  - DOMAIN-SUFFIX,elevenlabs.io,Proxy
+  - DOMAIN-SUFFIX,suno.com,Proxy
+  - DOMAIN-SUFFIX,meta.ai,Proxy
+  - DOMAIN-SUFFIX,manus.im,Proxy
+
+  # 测速 / Netflix
+  - DOMAIN-SUFFIX,speedtest.net,Proxy
+  - DOMAIN-SUFFIX,ooklaserver.net,Proxy
+  - DOMAIN-SUFFIX,fast.com,Proxy
+  - DOMAIN-SUFFIX,nflxvideo.net,Proxy
+
+  # Telegram
+  - IP-CIDR,91.108.4.0/22,Proxy,no-resolve
+  - IP-CIDR,91.108.8.0/22,Proxy,no-resolve
+  - IP-CIDR,91.108.12.0/22,Proxy,no-resolve
+  - IP-CIDR,91.108.16.0/22,Proxy,no-resolve
+  - IP-CIDR,91.108.20.0/22,Proxy,no-resolve
+  - IP-CIDR,91.108.56.0/22,Proxy,no-resolve
+  - IP-CIDR,91.105.192.0/23,Proxy,no-resolve
+  - IP-CIDR,149.154.160.0/20,Proxy,no-resolve
+  - IP-CIDR,95.161.64.0/20,Proxy,no-resolve
+  - IP-CIDR,185.76.151.0/24,Proxy,no-resolve
+
+  # GFWList，其余保持直连
+  - RULE-SET,gfwlist,Proxy
+  - MATCH,DIRECT

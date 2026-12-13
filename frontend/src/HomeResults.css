@@ -1,0 +1,44 @@
+.home .results > .section-tab-list { padding-inline: 12px; }
+.home .home-results .table .inner { min-width: 0; }
+.home .home-results .grid-row { column-gap: 14px; }
+.home .home-results-quant .grid-row {
+  grid-template-columns: 18px minmax(180px, 2.7fr) minmax(54px, .65fr) minmax(78px, .95fr)
+    minmax(90px, 1.1fr) minmax(85px, 1fr) minmax(70px, .85fr) minmax(98px, 1fr);
+}
+.home .home-results-research .grid-row {
+  grid-template-columns: 18px minmax(170px, 2.2fr) minmax(125px, 1.4fr) minmax(88px, 1fr)
+    minmax(65px, .7fr) minmax(76px, .9fr) minmax(122px, 1.35fr);
+}
+.home-results .followup-cell { display: flex; align-items: flex-start; flex-direction: column; gap: 4px; }
+.home-results .hit-evidence { color: var(--ink-4); line-height: 1.45; overflow-wrap: anywhere; }
+.home-results .aicell .model-conflict { color: var(--warn-ink); }
+
+@media (max-width: 960px) {
+  .home .home-results .trow {
+    grid-template-columns: 18px repeat(3, minmax(0, 1fr));
+    column-gap: 8px;
+  }
+  .home .home-results-quant .trow {
+    grid-template-areas:
+      "check company company company"
+      "quality quality cap drop"
+      "yield yield rank odds";
+  }
+  .home .home-results-research .trow {
+    grid-template-areas:
+      "check company company company"
+      "clues clues clues clues"
+      "ai ai earnings decision"
+      "followup followup followup followup";
+  }
+  .home .home-results-research .trow .verdict-cell { justify-self: start; }
+  .home .home-results-research .trow .followup-cell {
+    grid-area: followup;
+    display: flex;
+    align-items: baseline;
+    flex-flow: row wrap;
+    gap: 3px 6px;
+  }
+  .home .home-results-research .followup-cell::before { width: 100%; }
+  .home-results .clues > .chip + .chip { margin-inline-start: 6px; }
+}

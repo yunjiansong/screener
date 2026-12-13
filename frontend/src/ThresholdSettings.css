@@ -1,0 +1,133 @@
+.page.thresholds { width: 100%; max-width: 1080px; }
+.threshold-heading, .threshold-actions, .threshold-saved {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.threshold-heading { justify-content: space-between; }
+.threshold-heading p, .threshold-row p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-4);
+}
+.threshold-heading p { font-size: 13px; margin-top: 7px; }
+.threshold-saved {
+  border: 0;
+  border-radius: 8px;
+  padding: 9px 14px;
+  color: var(--ink-3);
+  background: var(--accent-soft);
+  font-size: 12px;
+  cursor: pointer;
+}
+.threshold-saved strong { font-size: 17px; color: var(--accent); }
+.threshold-saved:hover { background: var(--ext-bg); }
+.threshold-card .section-tab-list { padding: 4px 10px 0; }
+.threshold-card .section-tab-list > [role="tab"] { min-height: 44px; }
+.threshold-card .section-tab-panel { outline-offset: -2px; }
+.threshold-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 172px 132px;
+  align-items: center;
+  gap: 8px 20px;
+  padding: 12px 24px;
+}
+.threshold-row + .threshold-row { border-top: 1px solid var(--line-faint); }
+.threshold-row:hover { background: var(--hover); }
+.threshold-row label { font-size: 14px; font-weight: 550; cursor: pointer; }
+.threshold-row.edited label { color: var(--accent); }
+.threshold-input {
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  gap: 6px;
+  border: 1px solid var(--control);
+  border-radius: 8px;
+  background: var(--input-bg);
+  color: var(--ink-4);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.threshold-row.edited .threshold-input { border-color: var(--accent); }
+.threshold-input:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+.threshold-input input {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  color: var(--ink);
+  background: transparent;
+  text-align: right;
+  font-size: 14px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+  appearance: textfield;
+}
+.threshold-input input::-webkit-inner-spin-button,
+.threshold-input input::-webkit-outer-spin-button { appearance: none; margin: 0; }
+.threshold-field .threshold-input.invalid { border-color: var(--bad); }
+.threshold-field small { display: block; margin-top: 4px; color: var(--bad-ink); }
+.threshold-default {
+  justify-self: end;
+  padding: 6px 0;
+  border: 0;
+  color: var(--accent);
+  background: none;
+  font-size: 12px;
+  cursor: pointer;
+}
+.threshold-default:enabled:hover { text-decoration: underline; }
+.threshold-default:disabled, .threshold-footer .link:disabled {
+  text-decoration: none;
+  color: var(--ink-5);
+  cursor: default;
+}
+.threshold-footer {
+  position: sticky;
+  bottom: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 12px 12px;
+  padding: 14px 24px;
+  background: var(--card-sub);
+}
+.threshold-footer .error { margin-bottom: 12px; overflow-wrap: anywhere; }
+.threshold-footer .error .link { margin-left: 8px; }
+.threshold-status { margin-left: auto; color: var(--ink-4); font-size: 12px; }
+.threshold-status .link { color: var(--bad-ink); }
+.threshold-actions .btn { justify-content: center; height: 36px; }
+.threshold-actions .btn.primary { min-width: 126px; }
+
+@media (max-width: 760px) {
+  .threshold-row {
+    grid-template-columns: minmax(0, 1fr) 140px;
+    gap: 2px 14px;
+    padding: 12px 16px;
+  }
+  .threshold-row > :first-child { grid-row: 1 / 3; }
+  .threshold-row label { font-size: 13px; }
+  .threshold-default { padding: 3px 0; }
+  .threshold-footer { padding: 12px 16px; }
+}
+@media (max-width: 560px) {
+  .threshold-heading { gap: 8px; }
+  .threshold-saved { padding: 6px 10px; }
+  .threshold-saved strong { font-size: 15px; }
+  .threshold-card .section-tab-list { padding-inline: 4px; gap: 0; }
+  .threshold-card .section-tab-list > [role="tab"] { flex-grow: 1; font-size: 12px; padding-inline: 6px; }
+  .threshold-actions { gap: 10px 12px; }
+  .threshold-status { flex: 1 1 calc(100% - 172px); text-align: right; }
+  .threshold-actions .btn { flex: 1 1 calc(50% - 6px); padding-inline: 6px; }
+  .threshold-row { scroll-margin-bottom: 110px; grid-template-columns: minmax(0, 1fr) 130px; }
+  .threshold-input { padding-inline: 7px; gap: 4px; }
+  .threshold-input input { font-size: 16px; }
+}
+@media (max-width: 360px) {
+  .threshold-row { padding: 12px; }
+  .threshold-row > :first-child { grid-area: 1 / 1 / 2 / 3; margin-bottom: 6px; }
+  .threshold-field { grid-column: 1 / 3; max-width: 54%; grid-row: 2; }
+  .threshold-default { grid-column: 2; grid-row: 2; }
+}

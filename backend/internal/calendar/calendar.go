@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata" // Nasdaq and SEC dates use US Eastern time, including on hosts without zoneinfo.
 
 	"stockscreener/internal/fetch"
 )
@@ -38,6 +39,7 @@ func New(web, sec *fetch.Client) *Service {
 }
 
 var reNasdaqDate = regexp.MustCompile(`(\d{1,2})/(\d{1,2})/(\d{4})`)
+var newYork, _ = time.LoadLocation("America/New_York")
 
 func (s *Service) nasdaq(ctx context.Context, ticker string) (*Earnings, error) {
 	u := "https://api.nasdaq.com/api/analyst/" + strings.ReplaceAll(ticker, ".", "-") + "/earnings-date"
@@ -87,11 +89,11 @@ func (s *Service) secEstimate(ctx context.Context, cik int, now time.Time) (*Ear
 	best := ""
 	today := now.Format(time.DateOnly)
 	for i, f := range rec.Form {
-		if f != "8-K" || i >= len(rec.Items) || !strings.Contains(rec.Items[i], "2.02") {
+		if f != "8-K" || i >= len(rec.Items) || i >= len(rec.FilingDate) || !strings.Contains(rec.Items[i], "2.02") {
 			continue
 		}
 		d, err := time.Parse(time.DateOnly, rec.FilingDate[i])
-		if err != nil || now.Sub(d) > 400*24*time.Hour {
+		if err != nil || rec.FilingDate[i] > today || now.Sub(d) > 400*24*time.Hour {
 			continue
 		}
 		for _, next := range []time.Time{d.AddDate(0, 0, 91), d.AddDate(0, 0, 364)} { // a quarter on, a year on
@@ -109,24 +111,25 @@ func (s *Service) secEstimate(ctx context.Context, cik int, now time.Time) (*Ear
 
 // Next returns the next earnings date, or nil when neither source knows.
 func (s *Service) Next(ctx context.Context, cik int, ticker string) *Earnings {
+	return s.nextAt(ctx, cik, ticker, time.Now())
+}
+
+func (s *Service) nextAt(ctx context.Context, cik int, ticker string, now time.Time) *Earnings {
+	now = now.In(newYork)
+	today := now.Format(time.DateOnly)
 	s.mu.Lock()
-	if m, ok := s.memo[ticker]; ok && time.Since(m.at) < 6*time.Hour {
+	if m, ok := s.memo[ticker]; ok && now.Sub(m.at) < 6*time.Hour && m.at.Format(time.DateOnly) == today {
 		s.mu.Unlock()
 		return m.e
 	}
 	s.mu.Unlock()
-	now := time.Now()
 	e, err := s.nasdaq(ctx, ticker)
-	if err != nil || e.Date < now.AddDate(0, 0, -1).Format(time.DateOnly) { // stale: already reported
-		if alt, err2 := s.secEstimate(ctx, cik, now); err2 == nil {
-			e = alt
-		} else if err != nil {
-			e = nil
-		}
+	if err != nil || e.Date < today {
+		e, _ = s.secEstimate(ctx, cik, now)
 	}
 	if ctx.Err() == nil {
 		s.mu.Lock()
-		s.memo[ticker] = memoEntry{e, time.Now()}
+		s.memo[ticker] = memoEntry{e, now}
 		s.mu.Unlock()
 	}
 	return e

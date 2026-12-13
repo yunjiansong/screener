@@ -71,7 +71,8 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
 
   const T = (v: number) => (log ? Math.log(v) : v);
   const inv = (t: number) => (log ? Math.exp(t) : t);
-  const values = [...valid.map((p) => p.value), ...refLines.map((r) => r.value), ...(ov.filter((v) => v != null) as number[])].filter((v) => !log || v > 0).map(T);
+  const refs = refLines.filter(r => Number.isFinite(r.value) && (!log || r.value > 0));
+  const values = [...valid.map((p) => p.value), ...refs.map((r) => r.value), ...ov.filter(v => v != null)].map(T);
   const rawMin = Math.min(...values);
   let lo = rawMin;
   let hi = Math.max(...values);
@@ -86,7 +87,7 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
   const base = PAD.top + innerH;
 
   // Keep direct labels of nearby reference lines from overlapping.
-  const sortedRefs = [...refLines].sort((a, b) => b.value - a.value);
+  const sortedRefs = [...refs].sort((a, b) => b.value - a.value);
   const labelY = new Map<string, number>();
   let prev = -Infinity;
   for (const r of sortedRefs) {
@@ -95,12 +96,18 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
     prev = ly;
   }
 
-  // Gaps (missing values) break the line instead of being bridged.
+  // Close each filled segment at its own baseline, leaving missing periods empty.
   let line = "";
+  let area = "";
+  let start = 0;
   let pen = false;
   points.forEach((p, i) => {
     if (p.value == null) return void (pen = false);
-    line += `${pen ? "L" : "M"}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`;
+    if (!pen) start = i;
+    const segment = `${pen ? "L" : "M"}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`;
+    line += segment;
+    area += segment;
+    if (points[i + 1]?.value == null) area += `L${x(i).toFixed(1)},${base}L${x(start).toFixed(1)},${base}Z`;
     pen = true;
   });
   let ovLine = "";
@@ -111,15 +118,14 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
     pen = true;
   });
   const ovLastI = ov.length - 1 - [...ov].reverse().findIndex((v) => v != null);
-  const firstI = points.findIndex((p) => p.value != null);
   const lastI = points.length - 1 - [...points].reverse().findIndex((p) => p.value != null);
-  const area = `${line}L${x(lastI).toFixed(1)},${base}L${x(firstI).toFixed(1)},${base}Z`;
   const ticks = [0, 1, 2, 3].map((k) => inv(lo + ((hi - lo) * k) / 3));
+  const spansYears = points[0].date.slice(0, 4) !== points.at(-1)!.date.slice(0, 4);
   const yearTicks =
     xTicks === "years"
       ? points.map((p, i) => ({ i, year: p.date.slice(0, 4), month: p.date.slice(5, 7) })).filter((p) => p.month === "01" && Number(p.year) % 2 === 0)
       : points
-          .map((p, i) => ({ i, year: `${Number(p.date.slice(5, 7))}月`, first: i > 0 && p.date.slice(0, 7) !== points[i - 1].date.slice(0, 7) }))
+          .map((p, i) => ({ i, year: spansYears ? p.date.slice(2, 7).replace("-", "/") : `${Number(p.date.slice(5, 7))}月`, first: i > 0 && p.date.slice(0, 7) !== points[i - 1].date.slice(0, 7) }))
           .filter((p) => p.first)
           .filter((_, k, all) => k % Math.ceil(all.length / 8) === 0); // at most ~8 month labels
 
@@ -131,7 +137,7 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
     setHover(points[c].value == null ? null : c);
   };
 
-  const h = hover == null ? null : (points[hover] as { date: string; value: number });
+  const h = hover == null || points[hover]?.value == null ? null : (points[hover] as { date: string; value: number });
   const hOv = hover == null ? null : (ov[hover] ?? null);
   const last = points[lastI] as { date: string; value: number };
   return (
@@ -162,7 +168,7 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
             <rect className="shade" x={x(shadeFrom)} y={PAD.top} width={x(points.length - 1) - x(shadeFrom)} height={innerH} />
           )}
           <path className="area" d={area} />
-          {refLines.map((r) => (
+          {refs.map((r) => (
             <g key={r.label}>
               <line className="ref" x1={x(r.fromIndex ?? 0)} x2={W - PAD.right} y1={y(r.value)} y2={y(r.value)} />
               <text className="ref-label" x={W - PAD.right + 6} y={labelY.get(r.label)} dy="0.32em">
@@ -211,7 +217,7 @@ export function LineChart({ title, note, data, format, refLines = [], log = fals
                 {hOv != null ? (
                   <>
                     <strong>{format(hOv)}</strong>
-                    <span>{fmtDev(h.value / hOv - 1)}</span>
+                    {hOv !== 0 && <span>{fmtDev(h.value / hOv - 1)}</span>}
                   </>
                 ) : (
                   <span className="muted">历史不足</span>

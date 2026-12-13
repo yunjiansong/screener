@@ -46,6 +46,19 @@ func Listings(ctx context.Context, c *fetch.Client, exchanges []string) ([]Listi
 	if err != nil {
 		return nil, err
 	}
+	return parseListings(body, exchanges)
+}
+
+// CachedListings reads the saved exchange list without a freshness check or network access.
+func CachedListings(c *fetch.Client, exchanges []string) ([]Listing, error) {
+	body, err := c.GetCached("sec/company_tickers_exchange.json")
+	if err != nil {
+		return nil, err
+	}
+	return parseListings(body, exchanges)
+}
+
+func parseListings(body []byte, exchanges []string) ([]Listing, error) {
 	var raw struct {
 		Data [][]any `json:"data"`
 	}
@@ -55,6 +68,9 @@ func Listings(ctx context.Context, c *fetch.Client, exchanges []string) ([]Listi
 	seen := map[int]bool{}
 	var out []Listing
 	for _, row := range raw.Data {
+		if len(row) < 4 {
+			continue
+		}
 		cik, _ := row[0].(float64)
 		name, _ := row[1].(string)
 		ticker, _ := row[2].(string)
@@ -106,6 +122,11 @@ type spec struct {
 }
 
 var specs = map[string]spec{
+	"restricted": {gaap: []string{"RestrictedCashAndCashEquivalentsCurrent"}, instant: true},
+	"minority":   {gaap: []string{"MinorityInterest"}, ifrs: []string{"NoncontrollingInterests"}, instant: true},
+	"ap":         {gaap: []string{"AccountsPayableCurrent"}, ifrs: []string{"TradePayablesCurrent"}, instant: true},
+	"ap_change":  {gaap: []string{"IncreaseDecreaseInAccountsPayable"}},
+	"inv_change": {gaap: []string{"IncreaseDecreaseInInventories"}},
 	"revenue": {gaap: []string{"Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
 		"RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet", "SalesRevenueGoodsNet"},
 		ifrs: []string{"Revenue", "RevenueFromContractsWithCustomers"}, max: true},
@@ -130,8 +151,9 @@ var specs = map[string]spec{
 	"capex_agg": {gaap: []string{"PaymentsToAcquireProductiveAssets"}},
 	"shares": {gaap: []string{"WeightedAverageNumberOfDilutedSharesOutstanding", "WeightedAverageNumberOfSharesOutstandingBasic"},
 		ifrs: []string{"AdjustedWeightedAverageShares", "WeightedAverageShares"}, shares: true},
-	"cash": {gaap: []string{"CashAndCashEquivalentsAtCarryingValue", "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"},
+	"cash": {gaap: []string{"CashAndCashEquivalentsAtCarryingValue"},
 		ifrs: []string{"CashAndCashEquivalents"}, instant: true},
+	"cash_aggregate": {gaap: []string{"CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"}, instant: true},
 	"st_invest": {gaap: []string{"ShortTermInvestments", "MarketableSecuritiesCurrent", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"},
 		ifrs: []string{"CurrentInvestments"}, instant: true, max: true},
 	"debt_total": {gaap: []string{"DebtLongtermAndShorttermCombinedAmount"}, ifrs: []string{"Borrowings"}, instant: true},
@@ -280,6 +302,7 @@ func buildCompany(ff factsFile, maxYears int) *model.Company {
 		return nil
 	}
 
+	cashTags := map[string][]fact{}
 	values := map[string]map[string]float64{} // field -> fiscal year end -> value
 	for field, s := range specs {
 		unit := currency
@@ -288,7 +311,14 @@ func buildCompany(ff factsFile, maxYears int) *model.Company {
 		}
 		merged := map[string]float64{}
 		for _, name := range conceptsFor(s) {
-			for end, v := range annualValues(s.concept(facts[name]), unit, s.instant) {
+			cc := s.concept(facts[name])
+			switch field {
+			case "ocf", "capex", "capex_agg", "sbc", "revenue":
+				if cc != nil {
+					cashTags[name] = cc.Units[unit]
+				}
+			}
+			for end, v := range annualValues(cc, unit, s.instant) {
 				old, ok := merged[end]
 				switch {
 				case !ok:
@@ -335,8 +365,8 @@ func buildCompany(ff factsFile, maxYears int) *model.Company {
 		if y.Capex != nil && y.Revenue != nil && *y.Revenue > 0 {
 			capexRatios = append(capexRatios, *y.Capex / *y.Revenue)
 		}
-		y.Cash = model.F(orZero(get("cash", end)) + orZero(get("st_invest", end)))
-		y.Debt = model.F(debt(get, end))
+		y.Cash = cashBalance(get, end)
+		y.Debt = debt(get, end)
 		setExtras(&y, func(f string) *float64 { return get(f, end) })
 		years = append(years, y)
 	}
@@ -347,16 +377,26 @@ func buildCompany(ff factsFile, maxYears int) *model.Company {
 		y := &years[i]
 		capex := orZero(y.Capex)
 		if y.Capex == nil && len(capexRatios) > 0 && y.Revenue != nil {
-			capex = capexRatios[len(capexRatios)/2] * *y.Revenue
+			capex = medianCapexRatio(capexRatios) * *y.Revenue
 			y.CapexImputed = true
 		}
 		y.FCF = model.F(*y.OCF - capex)
 	}
 	c := &model.Company{Currency: currency, Taxonomy: taxonomy, Years: years,
-		TTM: buildTTM(facts, conceptsFor, taxonomy, currency, values, years)}
+		TTM:         buildTTM(facts, conceptsFor, taxonomy, currency, values, years),
+		CashHistory: annualCashHistory(cashTags, sorted, conceptsFor, taxonomy)}
+	if len(c.TTM) == 0 && len(years) > 0 {
+		c.QuarterFacts = foreignQuarterFacts(facts, conceptsFor, taxonomy, currency, years[len(years)-1].End)
+	}
 	setShareComparisons(c, facts, values["ocf"], conceptsFor(specs["ocf"]))
 	checkIssuanceScope(c, facts)
 	return c
+}
+
+// medianCapexRatio takes a nonempty, sorted series of disclosed capex/revenue ratios.
+func medianCapexRatio(sorted []float64) float64 {
+	n := len(sorted)
+	return (sorted[(n-1)/2] + sorted[n/2]) / 2
 }
 
 // Separate cash receipts may overlap the reported share line. Companyfacts does not
@@ -389,23 +429,50 @@ func checkIssuanceScope(c *model.Company, facts map[string]json.RawMessage) {
 	}
 }
 
-// debt takes the largest of the alternative totals, since a missing component only ever
-// understates. Interest-bearing debt excludes leases; lease-inclusive totals are the fallback
-// for filers whose lease-free tags are missing or clearly partial.
-func debt(get func(string, string) *float64, end string) float64 {
-	long := math.Max(orZero(get("lt_debt", end)), orZero(get("lt_debt_nc", end))+orZero(get("lt_debt_c", end)))
-	d := math.Max(orZero(get("debt_total", end)), long+orZero(get("st_debt", end)))
-	if nc := get("lt_debt_nc", end); nc != nil {
-		d = math.Max(d, *nc+orZero(get("debt_c", end)))
+// Cash includes reported short-term investments when available.
+func cashBalance(get func(string, string) *float64, end string) *float64 {
+	cash := get("cash", end)
+	if cash == nil {
+		cash = get("cash_aggregate", end)
 	}
-	cur := math.Max(orZero(get("lt_debt_lease_c", end)), orZero(get("debt_c", end)))
-	withLeases := math.Max(orZero(get("debt_lease", end)), orZero(get("lt_debt_lease", end))+cur)
-	// Finance leases are a small share of debt; a lease-free figure under half the
-	// lease-inclusive total is a partial tag (DPZ files only "other borrowings" as LongTermDebt).
+	if cash == nil {
+		return nil
+	}
+	return model.F(*cash + orZero(get("st_invest", end)))
+}
+
+// Use the largest alternative debt total. Lease-inclusive totals cover filers
+// whose lease-free tags are missing or clearly partial.
+func debt(get func(string, string) *float64, end string) *float64 {
+	known := false
+	amount := func(field string) float64 {
+		if p := get(field, end); p != nil {
+			known = true
+			return *p
+		}
+		return 0
+	}
+	nc := get("lt_debt_nc", end)
+	long := math.Max(amount("lt_debt"), orZero(nc)+amount("lt_debt_c"))
+	d := math.Max(amount("debt_total"), long+amount("st_debt"))
+	debtCurrent := amount("debt_c")
+	if nc != nil {
+		known = true
+		d = math.Max(d, *nc+debtCurrent)
+	}
+	cur := math.Max(amount("lt_debt_lease_c"), debtCurrent)
+	withLeases := math.Max(amount("debt_lease"), amount("lt_debt_lease")+cur)
+	if !known {
+		if total := get("liabilities", end); total != nil && *total == 0 {
+			return model.F(0)
+		}
+		return nil
+	}
+	// A lease-free figure below half the lease-inclusive total is a partial tag.
 	if d < withLeases*leasePartial {
-		return withLeases
+		return model.F(withLeases)
 	}
-	return d
+	return model.F(d)
 }
 
 const leasePartial = 0.5
@@ -534,6 +601,9 @@ func setExtras(y *model.Year, get func(field string) *float64) {
 	}
 	y.Buyback, y.Dividends, y.Tax, y.Pretax = get("buyback"), get("dividends"), get("tax"), get("pretax")
 	y.Assets, y.CurAssets, y.CurLiab, y.Retained = get("assets"), get("cur_assets"), get("cur_liab"), get("retained")
+	y.RestrictedCash, y.ShortInvestments, y.Minority = get("restricted"), get("st_invest"), get("minority")
+	y.CashIncludesRestricted = y.Cash != nil && get("cash") == nil && get("cash_aggregate") != nil
+	y.Payables, y.PayablesChange, y.InventoryChange = get("ap"), get("ap_change"), get("inv_change")
 	y.Inventory, y.Receivables, y.Goodwill, y.Intangibles = get("inventory"), get("receivables"), get("goodwill"), get("intangibles")
 	y.Liabilities = get("liabilities")
 	if y.Liabilities == nil && y.Assets != nil && y.Equity != nil { // many filers tag only "liabilities and equity"

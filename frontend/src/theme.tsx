@@ -34,7 +34,13 @@ export function ThemeToggle() {
   return (
     <div className="seg theme" role="group" aria-label="主题">
       {opts.map(([k, label]) => (
-        <button key={k} className={mode === k ? "on" : ""} aria-pressed={mode === k} onClick={() => setMode(k)}>{label}</button>
+        <button key={k} className={mode === k ? "on" : ""} aria-label={label} title={label} aria-pressed={mode === k} onClick={() => setMode(k)}>
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8">
+            {k === "system" ? <path d="M3 4h18v13H3zM8 21h8m-4-4v4" /> : k === "dark" ?
+              <path d="M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11Z" /> :
+              <><circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5" /></>}
+          </svg>
+        </button>
       ))}
     </div>
   );

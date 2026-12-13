@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertLogRow, AlertSettings, Rules, ScanResult, WatchRow, alertsApi, pct, stanceChip, stanceLabel, verdictLabel } from "./api";
 import { AISettingsCard } from "./AI";
+import { SectionTabs } from "./SectionTabs";
+import { useUnsavedChanges } from "./useUnsavedChanges";
+import "./WatchSettings.css";
 
 // ---------- rule fields ----------
 
@@ -28,19 +31,48 @@ const fields: FieldDef[] = [
 ];
 
 const toInput = (f: FieldDef, v: number | boolean | undefined) =>
-  v == null || typeof v === "boolean" ? "" : f.kind === "pct" ? String(+(v * 100).toFixed(2)) : String(v);
-const fromInput = (f: FieldDef, s: string): number | undefined => {
-  if (s.trim() === "") return undefined;
-  const n = Number(s);
-  if (!isFinite(n)) return undefined;
-  return f.kind === "pct" ? n / 100 : n;
-};
+  typeof v !== "number" ? "" : f.kind === "pct" ? String(+(v * 100).toPrecision(15)) : String(v);
+
+// Keep raw edits across tab changes. A partial "-" or "7." must survive a
+// keystroke, and an invalid value must never be submitted as a cleared rule.
+type RuleEdits = Partial<Record<keyof Rules, string>>;
+export function parseRuleEdits(original: Rules, edits: RuleEdits) {
+  const values = { ...original };
+  const errors: RuleEdits = {};
+  for (const f of fields) {
+    const text = edits[f.key]?.trim();
+    if (text === undefined) continue;
+    if (!text || text === "default" && f.kind === "bool") {
+      delete values[f.key];
+    } else if (f.kind === "bool") {
+      Object.assign(values, { [f.key]: text === "on" });
+    } else {
+      const n = Number(text);
+      if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(text) || !Number.isFinite(n)) {
+        errors[f.key] = "请输入有效数字";
+      } else if ((f.key === "dailyDrop" || f.key === "drawdown") && (n < -100 || n > 0)) {
+        errors[f.key] = "请填写 -100 到 0 之间的百分比";
+      } else if ((f.kind === "price" || f.kind === "times" || f.key === "newsMove") && n < 0) {
+        errors[f.key] = "不能为负数";
+      } else if (original[f.key] == null || n !== Number(toInput(f, original[f.key]))) {
+        Object.assign(values, { [f.key]: f.kind === "pct" ? n / 100 : n });
+      }
+    }
+  }
+  return { values, errors, valid: !Object.keys(errors).length };
+}
+
+function rulesChanged(a: Rules, b: Rules, overrides: boolean) {
+  return fields.some(f => !overrides && f.kind === "bool"
+    ? !!a[f.key] !== !!b[f.key]
+    : a[f.key] !== b[f.key]);
+}
 export const describe = (f: FieldDef, v: number | boolean | undefined) => {
   if (v == null || v === false) return "";
   if (v === true) return f.label;
   if (f.kind === "price") return `${f.label} $${v}`;
   if (f.kind === "times") return `${f.label} ${v}x`;
-  return `${f.label} ${(Number(v) * 100).toFixed(0)}%`;
+  return `${f.label} ${toInput(f, v)}%`;
 };
 
 export function rulesSummary(r: Rules) {
@@ -49,7 +81,9 @@ export function rulesSummary(r: Rules) {
 
 // RulesForm edits either the defaults (blank = off) or a company's overrides
 // (blank = use default, 0 = turn this default off).
-function RulesForm({ value, onChange, defaults }: { value: Rules; onChange: (r: Rules) => void; defaults?: Rules }) {
+export function RulesForm({ value, edits, errors, onChange, defaults }: {
+  value: Rules; edits: RuleEdits; errors: RuleEdits; onChange: (r: RuleEdits) => void; defaults?: Rules;
+}) {
   const overrides = defaults != null;
   return (
     <div className="rules">
@@ -57,19 +91,14 @@ function RulesForm({ value, onChange, defaults }: { value: Rules; onChange: (r: 
         .filter((f) => overrides || !f.perCompanyOnly)
         .map((f) => {
           const def = defaults?.[f.key];
+          const change = (text: string) => onChange({ ...edits, [f.key]: text });
           if (f.kind === "bool") {
             const v = value[f.key] as boolean | undefined;
             const sel = v == null ? (overrides ? "default" : "off") : v ? "on" : "off";
             return (
               <label key={f.key} className="rule" title={f.hint}>
                 <span>{f.label}</span>
-                <select
-                  value={sel}
-                  onChange={(e) => {
-                    const s = e.target.value;
-                    onChange({ ...value, [f.key]: s === "default" ? undefined : s === "on" });
-                  }}
-                >
+                <select name={f.key} value={edits[f.key] ?? sel} onChange={(e) => change(e.target.value)}>
                   {overrides && <option value="default">默认（{def ? "开" : "关"}）</option>}
                   <option value="on">开</option>
                   <option value="off">关</option>
@@ -84,15 +113,17 @@ function RulesForm({ value, onChange, defaults }: { value: Rules; onChange: (r: 
               <span className="with-unit">
                 {f.kind === "price" && <i>$</i>}
                 <input
-                  inputMode="decimal"
-                  value={toInput(f, value[f.key] as number | undefined)}
-                  placeholder={overrides ? (def != null ? `默认 ${toInput(f, def as number)}` : "不提醒") : "不提醒"}
-                  onChange={(e) => onChange({ ...value, [f.key]: fromInput(f, e.target.value) })}
+                  name={f.key}
+                  inputMode={f.kind === "pct" && f.key !== "newsMove" ? "text" : "decimal"}
+                  aria-invalid={!!errors[f.key]}
+                  value={edits[f.key] ?? toInput(f, value[f.key])}
+                  placeholder={overrides && def != null ? `默认 ${toInput(f, def)}` : "不提醒"}
+                  onChange={(e) => change(e.target.value)}
                 />
                 {f.kind === "pct" && <i>%</i>}
                 {f.kind === "times" && <i>x</i>}
               </span>
-              <small>{f.hint}{overrides && f.kind !== "price" ? "；填 0 关闭默认" : ""}</small>
+              <small className={errors[f.key] ? "rule-error" : ""}>{errors[f.key] ?? (f.hint + (overrides && f.kind !== "price" ? "，填 0 关闭默认" : ""))}</small>
             </label>
           );
         })}
@@ -102,52 +133,85 @@ function RulesForm({ value, onChange, defaults }: { value: Rules; onChange: (r: 
 
 // ---------- watchlist page ----------
 
+export function WatchQuote({ snapshot: s }: { snapshot: WatchRow["snapshot"] }) {
+  // A failed scan serializes Go's zero values for price and drawdown. A valid
+  // quote can also lack a valuation, in which case the high is unavailable.
+  const quote = !s?.error && (s?.price ?? 0) > 0 ? s : {};
+  const upside = quote.upside;
+  return (
+    <>
+      <span className="r" data-label="现价">{quote.price != null ? `$${quote.price.toFixed(2)}` : "—"}</span>
+      <span className="r" data-label="单日" style={{ color: quote.dayChange != null && quote.dayChange <= -0.05 ? "var(--bad-ink)" : undefined }}>{pct(quote.dayChange, 1)}</span>
+      <span className="r" data-label="较5年高点">{pct(quote.high5y ? quote.drawdown : undefined, 1)}</span>
+      <span className="r" data-label="FCF 收益率">{pct(quote.fcfYield, 1)}</span>
+      <span className="r" data-label="估值分位">{pct(quote.percentile)}</span>
+      <span className="r" data-label="上行" style={{ color: !upside ? undefined : upside < 0 ? "var(--bad-ink)" : "var(--good-ink)" }}>{pct(upside)}</span>
+    </>
+  );
+}
+
 export function WatchlistPage({ onOpen }: { onOpen: (t: string) => void }) {
   const [rows, setRows] = useState<WatchRow[] | null>(null);
   const [defaults, setDefaults] = useState<Rules>({});
   const [editing, setEditing] = useState<number | null>(null);
   const [draft, setDraft] = useState<Rules>({});
+  const [edits, setEdits] = useState<RuleEdits>({});
+  const rules = parseRuleEdits(draft, edits);
   const [scan, setScan] = useState<ScanResult | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [action, setAction] = useState<"scan" | "save" | "remove" | "load" | null>("load");
+  const [revision, setRevision] = useState(0);
+  const busy = action != null;
   const [error, setError] = useState("");
+  const original = rows?.find(w => w.cik === editing)?.rules ?? {};
+  const dirty = editing != null && (!rules.valid || rulesChanged(original, rules.values, true));
+  useUnsavedChanges(dirty);
 
-  const load = useCallback(() => {
-    alertsApi
-      .watchlist()
-      .then((r) => {
-        setRows(r.items);
-        setDefaults(r.defaults);
-      })
-      .catch((e) => setError(String(e.message ?? e)));
-  }, []);
-  useEffect(load, [load]);
+  useEffect(() => {
+    let current = true;
+    alertsApi.watchlist().then((r) => {
+      if (!current) return;
+      setRows(r.items);
+      setDefaults(r.defaults);
+    }).catch(e => {
+      if (current) setError(`观察列表刷新失败 · ${e.message ?? e}`);
+    }).finally(() => { if (current) setAction(null); });
+    return () => { current = false; };
+  }, [revision]);
 
-  const runScan = async () => {
-    setBusy(true);
+  const refresh = () => {
+    setAction("load");
+    setError("");
+    setRevision(i => i + 1);
+  };
+  const run = async (kind: "scan" | "save" | "remove", task: () => Promise<void>) => {
+    setAction(kind);
     setError("");
     try {
-      setScan(await alertsApi.scan());
-      load();
+      await task();
+      refresh();
     } catch (e) {
-      setError(String((e as Error).message));
-    } finally {
-      setBusy(false);
+      const label = { scan: "扫描", save: "保存提醒", remove: "移除" }[kind];
+      setError(`${label}失败 · ${e instanceof Error ? e.message : e}`);
+      setAction(null);
     }
   };
 
   return (
-    <div className="page">
+    <div className="page watchlist">
       <div className="toolbar">
         <div className="left">
           <h2 className="ptitle">观察列表</h2>
           <span className="muted">在个股页将定性设为「先入观察」或勾选盯盘提醒后，会自动纳入此处跟踪</span>
         </div>
-        <button className="btn primary" disabled={busy} onClick={runScan}>{busy ? "正在扫描最新行情…" : "立即扫描"}</button>
+        <button className="btn primary" disabled={busy || !rows?.length} onClick={() => run("scan", async () => {
+          setScan(null);
+          setScan(await alertsApi.scan());
+        })}>{action === "scan" ? "正在扫描最新行情…" : "立即扫描"}</button>
       </div>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error} <button className="link" onClick={refresh}>刷新列表</button></p>}
       {scan && <ScanBanner r={scan} />}
       <div className="card table">
-        <div className="inner" style={{ minWidth: 1240 }}>
+        <div className="inner">
           <div className="wrow thead">
             <span>公司</span><span className="r">现价</span><span className="r">单日</span><span className="r">较5年高点</span>
             <span className="r">FCF 收益率</span><span className="r">估值分位</span><span className="r">上行</span>
@@ -157,42 +221,52 @@ export function WatchlistPage({ onOpen }: { onOpen: (t: string) => void }) {
             const s = w.snapshot ?? {};
             return (
               <div key={w.cik} className="wgroup">
-                <div className="wrow trow" onClick={() => onOpen(w.ticker)} role="link" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && onOpen(w.ticker)}>
-                  <div className="co">
+                <div className="wrow trow" onClick={() => onOpen(w.ticker)}>
+                  <div className="co" role="link" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && onOpen(w.ticker)}>
                     <div className="top"><b>{w.ticker}</b><span>{w.name}</span></div>
                     <div className="ind">{s.error ? s.error : w.scannedAt ? `扫描于 ${new Date(w.scannedAt).toLocaleString()}` : "还没扫描过"}</div>
                   </div>
-                  <span className="r">{s.price != null ? `$${s.price.toFixed(2)}` : "—"}</span>
-                  <span className="r" style={{ color: s.dayChange != null && s.dayChange <= -0.05 ? "var(--bad-ink)" : undefined }}>{pct(s.dayChange, 1)}</span>
-                  <span className="r">{pct(s.drawdown)}</span>
-                  <span className="r">{pct(s.fcfYield, 1)}</span>
-                  <span className="r">{pct(s.percentile)}</span>
-                  <span className="r" style={{ color: "var(--good-ink)" }}>{pct(s.upside)}</span>
-                  <span className="small">
+                  <WatchQuote snapshot={s} />
+                  <span className="small watch-verdict" data-label="判断 / 复查">
                     {w.judgement?.verdict ? verdictLabel[w.judgement.verdict] : "—"}
                     {w.judgement?.reviewOn && <span className="muted"> · {w.judgement.reviewOn} 复查</span>}
                   </span>
-                  <span className="small" title={w.ai ? `${new Date(w.ai.at).toLocaleString()} · ${w.ai.result.summary}` : ""}>
+                  <span className="small watch-ai" data-label="AI 最近诊断" title={w.ai ? `${new Date(w.ai.at).toLocaleString()} · ${w.ai.result.summary}` : ""}>
                     {w.ai ? <><span className={`chip ${stanceChip[w.ai.result.stance] ?? "neutral"}`}>{stanceLabel[w.ai.result.stance]}</span> <span className="muted">{new Date(w.ai.at).toLocaleDateString()}</span></> : <span className="muted">—</span>}
                   </span>
                   <span className="clues">
                     {rulesSummary(w.effective).map((t) => <span key={t} className="chip neutral">{t}</span>)}
                   </span>
                   <span className="actions-inline" onClick={(e) => e.stopPropagation()}>
-                    <button className="link" onClick={() => { setEditing(editing === w.cik ? null : w.cik); setDraft(w.rules ?? {}); }}>
+                    <button className="link" disabled={busy} aria-expanded={editing === w.cik} onClick={() => {
+                      if (dirty && !window.confirm("当前提醒规则有未保存的修改，确定放弃？")) return;
+                      setEditing(editing === w.cik ? null : w.cik);
+                      setDraft(w.rules ?? {});
+                      setEdits({});
+                    }}>
                       {editing === w.cik ? "收起" : "编辑提醒"}
                     </button>
-                    <button className="link danger" onClick={async () => { await alertsApi.unwatch(w.cik); load(); }}>移除</button>
+                    <button className="link danger" disabled={busy} onClick={() => {
+                      if (window.confirm(`从观察列表移除 ${w.ticker}？该公司的单独提醒规则和触发状态将清除。`)) {
+                        run("remove", async () => {
+                          await alertsApi.unwatch(w.cik);
+                          if (editing === w.cik) setEditing(null);
+                        });
+                      }
+                    }}>移除</button>
                   </span>
                 </div>
                 {editing === w.cik && (
-                  <div className="wedit">
-                    <RulesForm value={draft} onChange={setDraft} defaults={defaults} />
+                  <fieldset className="wedit" disabled={busy} aria-label={`${w.ticker} 提醒规则`}>
+                    <RulesForm value={draft} edits={edits} errors={rules.errors} onChange={setEdits} defaults={defaults} />
                     <div className="row-links">
-                      <button className="btn primary" onClick={async () => { await alertsApi.watch(w.cik, w.ticker, draft); setEditing(null); load(); }}>保存提醒</button>
-                      <button className="btn" onClick={() => setDraft({})}>全部用默认</button>
+                      <button className="btn primary" disabled={!rules.valid} onClick={() => run("save", async () => {
+                        await alertsApi.watch(w.cik, w.ticker, rules.values);
+                        setEditing(null);
+                      })}>{action === "save" ? "保存中…" : "保存提醒"}</button>
+                      <button className="btn" onClick={() => { setDraft({}); setEdits({}); }}>全部用默认</button>
                     </div>
-                  </div>
+                  </fieldset>
                 )}
               </div>
             );
@@ -219,103 +293,188 @@ function ScanBanner({ r }: { r: ScanResult }) {
 
 // ---------- settings page ----------
 
-export function AlertSettingsPage() {
-  const [s, setS] = useState<AlertSettings | null>(null);
-  const [meta, setMeta] = useState({ hasPassword: false, passwordFromEnv: false });
-  const [logs, setLogs] = useState<AlertLogRow[]>([]);
-  const [msg, setMsg] = useState("");
-  const [busy, setBusy] = useState(false);
+const settingsSections = [
+  { id: "delivery", label: "扫描与邮件" },
+  { id: "rules", label: "默认提醒规则" },
+  { id: "ai", label: "AI 诊断" },
+  { id: "history", label: "提醒记录" },
+] as const;
+type SettingsSection = typeof settingsSections[number]["id"];
 
-  const load = useCallback(() => {
-    alertsApi.settings().then((r) => {
-      setS(r.settings);
-      setMeta({ hasPassword: r.hasPassword, passwordFromEnv: r.passwordFromEnv });
+function AlertHistory() {
+  const [logs, setLogs] = useState<AlertLogRow[] | null>(null);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let current = true;
+    alertsApi.log().then(items => {
+      if (!Array.isArray(items)) throw new Error("服务返回的记录格式异常");
+      if (current) setLogs(items);
+    }).catch(err => {
+      if (current) setError(String(err.message ?? err));
     });
-    alertsApi.log().then(setLogs);
-  }, []);
-  useEffect(load, [load]);
-  if (!s) return <div className="page"><p className="muted">加载中…</p></div>;
+    return () => { current = false; };
+  }, [attempt]);
 
-  const smtp = (k: keyof AlertSettings["smtp"], v: string | number) => setS({ ...s, smtp: { ...s.smtp, [k]: v } });
-  const save = async () => {
-    setBusy(true);
-    try {
-      await alertsApi.saveSettings(s);
-      setMsg("已保存");
-      load();
-    } catch (e) {
-      setMsg(String((e as Error).message));
-    } finally {
-      setBusy(false);
-    }
+  const refresh = () => {
+    setError("");
+    setLogs(null);
+    setAttempt(i => i + 1);
   };
-  const test = async () => {
-    setBusy(true);
-    setMsg("发送中…");
-    try {
-      await alertsApi.saveSettings(s);
-      const r = await alertsApi.test();
-      setMsg(r.delivery === "sent" ? `测试邮件已发到 ${s.smtp.to}` : `未配置 SMTP，测试邮件已存为本地文件：${r.delivery.slice(8)}`);
-    } catch (e) {
-      setMsg(String((e as Error).message));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
-    <div className="page">
-      <h2 className="ptitle">提醒设置</h2>
-      <div className="settings-grid">
-        <div className="card">
-          <div className="card-head"><strong>扫描与邮件</strong><span>保存后立即生效</span></div>
-          <div className="form">
-            <label className="frm inline"><span>定时扫描</span>
-              <select value={s.enabled ? "on" : "off"} onChange={(e) => setS({ ...s, enabled: e.target.value === "on" })}>
-                <option value="on">开（网页服务运行时）</option><option value="off">关</option>
-              </select></label>
-            <label className="frm inline"><span>每隔</span>
-              <span className="with-unit"><input type="number" min={1} value={s.intervalHours} onChange={(e) => setS({ ...s, intervalHours: Number(e.target.value) })} /><i>小时</i></span></label>
-            <label className="frm"><span>收件人</span><input value={s.smtp.to} placeholder="you@example.com，多个用逗号分隔" onChange={(e) => smtp("to", e.target.value)} /></label>
-            <label className="frm"><span>SMTP 服务器</span><input value={s.smtp.host} placeholder="smtp.gmail.com" onChange={(e) => smtp("host", e.target.value)} /></label>
-            <label className="frm inline"><span>端口</span><input type="number" value={s.smtp.port} onChange={(e) => smtp("port", Number(e.target.value))} /></label>
-            <label className="frm"><span>登录账号</span><input value={s.smtp.username} placeholder="通常就是发件邮箱" onChange={(e) => smtp("username", e.target.value)} /></label>
-            <label className="frm"><span>密码 / 应用专用密码</span>
-              <input type="password" value={s.smtp.password ?? ""} placeholder={meta.passwordFromEnv ? "已从环境变量 SMTP_PASSWORD 读取" : meta.hasPassword ? "已保存（留空不修改）" : "Gmail 需要「应用专用密码」"} onChange={(e) => smtp("password", e.target.value)} /></label>
-            <label className="frm"><span>发件人（可选）</span><input value={s.smtp.from} placeholder="默认同登录账号" onChange={(e) => smtp("from", e.target.value)} /></label>
-            <label className="frm"><span>邮件里的链接</span><input value={s.baseUrl} onChange={(e) => setS({ ...s, baseUrl: e.target.value })} /></label>
-            <p className="small muted">密码明文存库，建议通过环境变量 SMTP_PASSWORD 配置；未配置时邮件将输出至 data/outbox/。</p>
-            <div className="row-links">
-              <button className="btn primary" disabled={busy} onClick={save}>保存</button>
-              <button className="btn" disabled={busy} onClick={test}>发送测试邮件</button>
-              {msg && <span className="small muted">{msg}</span>}
-            </div>
-          </div>
-        </div>
-        <div className="card">
-          <div className="card-head"><strong>默认提醒阈值</strong><span>对观察列表里所有公司生效，可在每家公司单独覆盖</span></div>
-          <div className="form">
-            <RulesForm value={s.defaults} onChange={(defaults) => setS({ ...s, defaults })} />
-            <div className="row-links"><button className="btn primary" disabled={busy} onClick={save}>保存</button></div>
-          </div>
-        </div>
-        <AISettingsCard />
+    <div className="card settings-history">
+      <div className="card-head"><strong>最近 200 条提醒</strong>
+        <button className="link" disabled={logs === null && !error} onClick={refresh}>{error ? "重试" : "刷新记录"}</button>
       </div>
-      <div className="card">
-        <div className="card-head"><strong>提醒记录</strong><span>最近 200 条</span></div>
-        <div className="news">
-          {logs.map((l) => (
-            <div key={l.id} className="logrow">
-              <span className="nmeta">{new Date(l.at).toLocaleString()}</span>
-              <b>{l.ticker}</b>
-              <span>{l.rule}：{l.message}</span>
-              <span className="nmeta">{l.delivery.startsWith("outbox") ? "本地文件" : l.delivery === "sent" ? "已发送" : l.delivery}</span>
-            </div>
-          ))}
-          {logs.length === 0 && <p className="profile-loading">还没有触发过提醒。</p>}
-        </div>
-      </div>
+      {error ? <p className="profile-loading" role="alert">提醒记录加载失败 · {error}</p>
+        : logs === null ? <p className="profile-loading" role="status">正在加载提醒记录…</p>
+        : logs.length === 0 ? <p className="profile-loading">还没有触发过提醒。</p>
+        : logs.map(l => (
+          <div key={l.id} className="logrow">
+            <span className="nmeta">{new Date(l.at).toLocaleString()}</span>
+            <b>{l.ticker}</b>
+            <span>{l.rule}：{l.message}</span>
+            <span className="nmeta">{l.delivery.startsWith("outbox") ? "本地文件" : l.delivery === "sent" ? "已发送" : l.delivery}</span>
+          </div>
+        ))}
     </div>
   );
 }
 
+export function deliveryIssue(s: AlertSettings) {
+  if (!Number.isSafeInteger(s.intervalHours) || s.intervalHours < 1) return "扫描间隔应为至少 1 小时的整数";
+  if (!Number.isInteger(s.smtp.port) || s.smtp.port < 1 || s.smtp.port > 65535) return "SMTP 端口应为 1 到 65535 之间的整数";
+  return "";
+}
+
+export function settingsChanged(saved: AlertSettings, next: AlertSettings) {
+  return next.enabled !== saved.enabled || next.intervalHours !== saved.intervalHours || next.baseUrl !== saved.baseUrl
+    || (Object.keys(next.smtp) as (keyof AlertSettings["smtp"])[]).some(k => (next.smtp[k] ?? "") !== (saved.smtp[k] ?? ""))
+    || rulesChanged(saved.defaults, next.defaults, false);
+}
+
+export function AlertSettingsPage() {
+  const [active, setActive] = useState<SettingsSection>("delivery");
+  const [s, setS] = useState<AlertSettings | null>(null);
+  const [saved, setSaved] = useState<AlertSettings | null>(null);
+  const [edits, setEdits] = useState<RuleEdits>({});
+  const rules = parseRuleEdits(s?.defaults ?? {}, edits);
+  const issue = s && (deliveryIssue(s) || (!rules.valid && "请检查「默认提醒规则」中的数值"));
+  const reset = (next: AlertSettings) => {
+    setSaved(next);
+    setS(next);
+    setEdits({});
+  };
+  useUnsavedChanges(!!s && !!saved && (!rules.valid || settingsChanged(saved, { ...s, defaults: rules.values })));
+  const [meta, setMeta] = useState({ hasPassword: false, passwordFromEnv: false });
+  const [loadError, setLoadError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let current = true;
+    alertsApi.settings().then(r => {
+      if (current) {
+        reset(r.settings);
+        setMeta({ hasPassword: r.hasPassword, passwordFromEnv: r.passwordFromEnv });
+      }
+    }).catch(err => {
+      if (current) setLoadError(String(err.message ?? err));
+    });
+    return () => { current = false; };
+  }, [attempt]);
+
+  const edit = (next: AlertSettings) => {
+    setMsg("");
+    setS(next);
+  };
+  const submit = async (testMail = false) => {
+    if (!s || issue || busy) return;
+    setBusy(true);
+    setMsg(testMail ? "正在保存并发送测试邮件…" : "正在保存…");
+    try {
+      await alertsApi.saveSettings({ ...s, defaults: rules.values });
+    } catch (err) {
+      setMsg(`保存失败 · ${(err as Error).message}`);
+      setBusy(false);
+      return;
+    }
+    reset({ ...s, defaults: rules.values, smtp: { ...s.smtp, password: "" } });
+    if (s.smtp.password) setMeta(previous => ({ ...previous, hasPassword: true }));
+    if (testMail) {
+      try {
+        const r = await alertsApi.test();
+        setMsg(r.delivery === "sent" ? `测试邮件已发到 ${s.smtp.to}` : `测试邮件已存为本地文件 · ${r.delivery.replace(/^outbox: ?/, "")}`);
+      } catch (err) {
+        setMsg(`设置已保存，测试邮件发送失败 · ${(err as Error).message}`);
+      }
+    } else {
+      setMsg("已保存");
+    }
+    try {
+      const r = await alertsApi.settings();
+      setMeta({ hasPassword: r.hasPassword, passwordFromEnv: r.passwordFromEnv });
+      reset(r.settings);
+    } catch (err) {
+      setMsg(previous => `${previous}。重新读取设置失败 · ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const actions = (withTest: boolean) => (
+    <div className="row-links settings-wide">
+      <button className="btn primary" disabled={busy || !!issue} title="同时保存扫描、邮件和默认提醒规则" onClick={() => submit()}>保存提醒设置</button>
+      {withTest && <button className="btn" disabled={busy || !!issue} title="先保存当前提醒设置，再发送测试邮件" onClick={() => submit(true)}>发送测试邮件</button>}
+      {issue && <span className="small rule-error" role="alert">{issue}</span>}
+      {msg && <span className="small muted" role="status">{msg}</span>}
+    </div>
+  );
+  const panel = (id: SettingsSection) => {
+    if (id === "history") return <AlertHistory />;
+    if (id === "ai") return <AISettingsCard />;
+    if (!s) return (
+      <div className="card"><div className="form">
+        {loadError ? <div className="row-links" role="alert">提醒设置加载失败 · {loadError}
+          <button className="link" onClick={() => { setLoadError(""); setAttempt(i => i + 1); }}>重试</button>
+        </div> : <span className="muted" role="status">正在加载提醒设置…</span>}
+      </div></div>
+    );
+    if (id === "rules") return (
+      <div className="card"><fieldset className="form" disabled={busy}>
+        <p className="small muted">这些规则适用于观察列表中的所有公司。数值留空可关闭该项，个股可单独调整。</p>
+        <RulesForm value={s.defaults} edits={edits} errors={rules.errors} onChange={next => { setMsg(""); setEdits(next); }} />
+        {actions(false)}
+      </fieldset></div>
+    );
+    const smtp = (key: keyof AlertSettings["smtp"], value: string | number) => edit({ ...s, smtp: { ...s.smtp, [key]: value } });
+    return (
+      <div className="card"><fieldset className="form delivery-fields" disabled={busy}>
+        <label className="frm"><span>定时扫描</span>
+          <select value={s.enabled ? "on" : "off"} onChange={(e) => edit({ ...s, enabled: e.target.value === "on" })}>
+            <option value="on">开（网页服务运行时）</option><option value="off">关</option>
+          </select></label>
+        <label className="frm"><span>扫描间隔</span>
+          <span className="with-unit"><input type="number" required min={1} value={s.intervalHours || ""} onChange={(e) => edit({ ...s, intervalHours: Number(e.target.value) })} /><i>小时</i></span></label>
+        <label className="frm settings-wide"><span>收件人</span><input value={s.smtp.to} placeholder="you@example.com，多个用逗号分隔" onChange={(e) => smtp("to", e.target.value)} /></label>
+        <label className="frm"><span>SMTP 服务器</span><input value={s.smtp.host} placeholder="smtp.gmail.com" onChange={(e) => smtp("host", e.target.value)} /></label>
+        <label className="frm"><span>端口</span><input type="number" required min={1} max={65535} value={s.smtp.port || ""} onChange={(e) => smtp("port", Number(e.target.value))} /></label>
+        <label className="frm"><span>登录账号</span><input value={s.smtp.username} placeholder="通常就是发件邮箱" onChange={(e) => smtp("username", e.target.value)} /></label>
+        <label className="frm"><span>密码 / 应用专用密码</span>
+          <input type="password" disabled={meta.passwordFromEnv} value={s.smtp.password ?? ""} placeholder={meta.passwordFromEnv ? "已从环境变量 SMTP_PASSWORD 读取" : meta.hasPassword ? "已保存（留空不修改）" : "Gmail 需要「应用专用密码」"} onChange={(e) => smtp("password", e.target.value)} /></label>
+        <label className="frm"><span>发件人（可选）</span><input value={s.smtp.from} placeholder="默认同登录账号" onChange={(e) => smtp("from", e.target.value)} /></label>
+        <label className="frm"><span>邮件里的链接</span><input value={s.baseUrl} onChange={(e) => edit({ ...s, baseUrl: e.target.value })} /></label>
+        <p className="small muted settings-wide">建议使用环境变量 SMTP_PASSWORD 提供密码。此处填写的密码以明文存储。未配置 SMTP 时，邮件保存在 data/outbox/。</p>
+        {actions(true)}
+      </fieldset></div>
+    );
+  };
+
+  return (
+    <div className="page watch-settings">
+      <h2 className="ptitle">提醒设置</h2>
+      <SectionTabs label="提醒设置" items={settingsSections} active={active} onChange={setActive}>{panel}</SectionTabs>
+    </div>
+  );
+}

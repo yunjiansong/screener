@@ -21,9 +21,10 @@ type Bar struct {
 }
 
 type Chart struct {
-	Currency string
-	Price    float64
-	Bars     []Bar // monthly, split-adjusted, ascending
+	Currency  string
+	Price     float64
+	PriceDate string // exchange-local date of the regularMarketPrice, when supplied
+	Bars      []Bar  // monthly, split-adjusted, ascending
 }
 
 type Profile struct {
@@ -45,7 +46,7 @@ type reportedPoint struct {
 	AsOfDate      string `json:"asOfDate"`
 	CurrencyCode  string `json:"currencyCode"`
 	ReportedValue struct {
-		Raw float64 `json:"raw"`
+		Raw *float64 `json:"raw"`
 	} `json:"reportedValue"`
 }
 
@@ -97,6 +98,21 @@ func (y *Client) chart(ctx context.Context, symbol, rng, interval, key string, m
 	return parseChart(body, symbol, interval)
 }
 
+func (y *Client) CachedDailyHistory(symbol string) (*Chart, error) {
+	body, err := y.c.GetCached("yahoo/daily2y/" + symbol + ".json")
+	if err != nil {
+		return nil, err
+	}
+	return parseChart(body, symbol, "1d")
+}
+func (y *Client) CachedDailyChart(symbol string) (*Chart, error) {
+	body, err := y.c.GetCached("yahoo/daily/" + symbol + ".json")
+	if err != nil {
+		return nil, err
+	}
+	return parseChart(body, symbol, "1d")
+}
+
 // CachedMonthlyChart reads the previously cached monthly chart regardless of age.
 func (y *Client) CachedMonthlyChart(symbol string) (*Chart, error) {
 	body, err := y.c.GetCached("yahoo/chart/" + symbol + ".json")
@@ -113,6 +129,9 @@ func parseChart(body []byte, symbol, interval string) (*Chart, error) {
 				Meta struct {
 					Currency           string  `json:"currency"`
 					RegularMarketPrice float64 `json:"regularMarketPrice"`
+					RegularMarketTime  int64   `json:"regularMarketTime"`
+					ExchangeTimezone   string  `json:"exchangeTimezoneName"`
+					GMTOffset          *int    `json:"gmtoffset"`
 				} `json:"meta"`
 				Timestamp  []int64 `json:"timestamp"`
 				Indicators struct {
@@ -133,6 +152,18 @@ func parseChart(body []byte, symbol, interval string) (*Chart, error) {
 	res := r.Chart.Result[0]
 	closes, volumes := res.Indicators.Quote[0].Close, res.Indicators.Quote[0].Volume
 	out := &Chart{Currency: res.Meta.Currency, Price: res.Meta.RegularMarketPrice}
+	if out.Price > 0 && res.Meta.RegularMarketTime > 0 {
+		var loc *time.Location
+		if zone := res.Meta.ExchangeTimezone; zone != "" && zone != "Local" {
+			loc, _ = time.LoadLocation(zone)
+		}
+		if offset := res.Meta.GMTOffset; loc == nil && offset != nil && *offset >= -14*3600 && *offset <= 14*3600 {
+			loc = time.FixedZone("", *offset)
+		}
+		if loc != nil {
+			out.PriceDate = time.Unix(res.Meta.RegularMarketTime, 0).In(loc).Format(time.DateOnly)
+		}
+	}
 	for i, ts := range res.Timestamp {
 		if i < len(closes) && closes[i] != nil && *closes[i] > 0 {
 			t := time.Unix(ts, 0).UTC()
@@ -158,11 +189,24 @@ func (y *Client) MarketCapHistory(ctx context.Context, symbol string) (MarketCap
 	now := time.Now().UTC()
 	u := fmt.Sprintf("%s/ws/fundamentals-timeseries/v1/finance/timeseries/%s?type=monthlyMarketCap,quarterlyMarketCap,annualMarketCap&period1=%d&period2=%d",
 		Query1Base, url.PathEscape(symbol), now.AddDate(-10, 0, 0).Unix(), now.Unix())
-	body, err := y.c.Get(ctx, u, "yahoo/mcap/"+symbol+".json", 7*24*time.Hour)
+	body, err := y.c.GetValidated(ctx, u, "yahoo/mcap/"+symbol+".json", 7*24*time.Hour, func(raw []byte) error {
+		caps, err := parseMarketCaps(raw, symbol, now)
+		if err != nil {
+			return err
+		}
+		// A partial response may contain old history but lose the only usable
+		// spot anchor. Let the caller label the fallback without resetting its age.
+		if caps.Latest == nil {
+			if previous, err := y.CachedMarketCaps(symbol); err == nil && previous.Latest != nil {
+				return fmt.Errorf("market cap %s: history only, missing recent USD observations", symbol)
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return MarketCaps{}, err
 	}
-	return parseMarketCaps(body, now)
+	return parseMarketCaps(body, symbol, now)
 }
 
 func (y *Client) CachedMarketCaps(symbol string) (MarketCaps, error) {
@@ -170,21 +214,35 @@ func (y *Client) CachedMarketCaps(symbol string) (MarketCaps, error) {
 	if err != nil {
 		return MarketCaps{}, err
 	}
-	return parseMarketCaps(body, time.Now().UTC())
+	return parseMarketCaps(body, symbol, time.Now().UTC())
 }
 
-func parseMarketCaps(body []byte, now time.Time) (MarketCaps, error) {
+func parseMarketCaps(body []byte, symbol string, now time.Time) (MarketCaps, error) {
 	var r struct {
 		Timeseries struct {
 			Result []map[string]json.RawMessage `json:"result"`
+			Error  *struct{ Code string }       `json:"error"`
 		} `json:"timeseries"`
 	}
 	if err := json.Unmarshal(body, &r); err != nil {
-		return MarketCaps{}, err
+		return MarketCaps{}, fmt.Errorf("market cap %s: %w", symbol, err)
+	}
+	if r.Timeseries.Error != nil {
+		return MarketCaps{}, fmt.Errorf("market cap %s: Yahoo error %s", symbol, r.Timeseries.Error.Code)
 	}
 	byDate := map[string]float64{}
 	quarters := map[string]bool{}
 	for _, row := range r.Timeseries.Result {
+		// Older cache entries can omit the symbol.
+		if raw := row["meta"]; raw != nil {
+			var meta struct{ Symbol []string }
+			if err := json.Unmarshal(raw, &meta); err != nil {
+				return MarketCaps{}, fmt.Errorf("market cap %s: %w", symbol, err)
+			}
+			if len(meta.Symbol) > 1 || len(meta.Symbol) == 1 && !strings.EqualFold(meta.Symbol[0], symbol) {
+				return MarketCaps{}, fmt.Errorf("market cap %s: unexpected symbol %q", symbol, meta.Symbol)
+			}
+		}
 		for _, key := range []string{"monthlyMarketCap", "quarterlyMarketCap", "annualMarketCap"} {
 			var values []reportedPoint
 			if raw := row[key]; raw == nil || json.Unmarshal(raw, &values) != nil {
@@ -193,10 +251,10 @@ func parseMarketCaps(body []byte, now time.Time) (MarketCaps, error) {
 			for _, v := range values {
 				end, err := time.Parse(time.DateOnly, v.AsOfDate)
 				if err != nil || end.After(now) ||
-					v.CurrencyCode != "USD" || v.ReportedValue.Raw <= 0 {
+					v.CurrencyCode != "USD" || v.ReportedValue.Raw == nil || *v.ReportedValue.Raw <= 0 {
 					continue
 				}
-				value := v.ReportedValue.Raw
+				value := *v.ReportedValue.Raw
 				if prev, ok := byDate[v.AsOfDate]; ok && prev != value {
 					value = 0 // conflicting reports: omit this month regardless of response order
 				}
@@ -227,7 +285,7 @@ func parseMarketCaps(body []byte, now time.Time) (MarketCaps, error) {
 		}
 	}
 	if len(caps.ByMonth) == 0 && latest == "" {
-		return caps, fmt.Errorf("no usable USD month-end values")
+		return caps, fmt.Errorf("market cap %s: no usable USD observations", symbol)
 	}
 	// Preserve the old quarter-based spot valuation whenever that observation exists.
 	if latestQuarter != "" {
@@ -293,12 +351,36 @@ func (y *Client) Quarterly(ctx context.Context, symbol string, types []string, m
 	for i, t := range types {
 		q[i] = "quarterly" + t
 	}
-	u := fmt.Sprintf("https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/%s?type=%s&period1=%d&period2=%d",
-		url.PathEscape(symbol), strings.Join(q, ","), now.AddDate(-2, 0, 0).Unix(), now.Unix())
-	body, err := y.c.Get(ctx, u, "yahoo/quarterly/"+symbol+".json", maxAge)
+	u := fmt.Sprintf("%s/ws/fundamentals-timeseries/v1/finance/timeseries/%s?type=%s&period1=%d&period2=%d",
+		Query1Base, url.PathEscape(symbol), strings.Join(q, ","), now.AddDate(-4, 0, 0).Unix(), now.Unix())
+	body, err := y.c.GetValidated(ctx, u, "yahoo/quarterly-v2/"+symbol+".json", maxAge, func(raw []byte) error {
+		_, err := parseQuarters(raw, symbol, types)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
+	return parseQuarters(body, symbol, types)
+}
+
+func (y *Client) CachedQuarterly(symbol string, types []string) (map[string][]QuarterPoint, error) {
+	body, err := y.c.GetCached("yahoo/quarterly-v2/" + symbol + ".json")
+	if err == nil {
+		var points map[string][]QuarterPoint
+		if points, err = parseQuarters(body, symbol, types); err == nil {
+			return points, nil
+		}
+	}
+	// Keep periods from a single response. A metadata-only revenue series
+	// cannot anchor a four-quarter window, even if the rest of v2 is present.
+	body, legacyErr := y.c.GetCached("yahoo/quarterly/" + symbol + ".json")
+	if legacyErr != nil {
+		return nil, err
+	}
+	return parseQuarters(body, symbol, types)
+}
+
+func parseQuarters(body []byte, symbol string, types []string) (map[string][]QuarterPoint, error) {
 	var r struct {
 		Timeseries struct {
 			Result []map[string]json.RawMessage `json:"result"`
@@ -319,11 +401,14 @@ func (y *Client) Quarterly(ctx context.Context, symbol string, types []string, m
 				continue
 			}
 			for _, v := range vals {
-				if v != nil && v.AsOfDate != "" {
-					out[t] = append(out[t], QuarterPoint{v.AsOfDate, v.CurrencyCode, v.ReportedValue.Raw})
+				if v != nil && v.AsOfDate != "" && v.ReportedValue.Raw != nil {
+					out[t] = append(out[t], QuarterPoint{v.AsOfDate, v.CurrencyCode, *v.ReportedValue.Raw})
 				}
 			}
 		}
+	}
+	if len(out) == 0 || slices.Contains(types, "TotalRevenue") && len(out["TotalRevenue"]) == 0 {
+		return nil, fmt.Errorf("quarterly %s: no usable quarterly observations for the requested series", symbol)
 	}
 	return out, nil
 }

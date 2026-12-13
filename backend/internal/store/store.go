@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 	detail_json TEXT NOT NULL,
 	PRIMARY KEY (run_id, cik)
 );
+CREATE TABLE IF NOT EXISTS evaluation_snapshots (id TEXT PRIMARY KEY, detail_json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS evaluations_ticker ON evaluations(run_id, ticker);
 -- Judgements survive across runs: they are the human layer 4.
 CREATE TABLE IF NOT EXISTS judgements (
@@ -40,21 +41,6 @@ CREATE TABLE IF NOT EXISTS judgements (
 	note TEXT NOT NULL DEFAULT '', -- legacy free-form note
 	updated_at TEXT NOT NULL
 );`
-
-// Columns added after the first release; ALTER fails harmlessly once they exist.
-var migrations = []string{
-	`ALTER TABLE judgements ADD COLUMN worry TEXT NOT NULL DEFAULT ''`,
-	`ALTER TABLE judgements ADD COLUMN why TEXT NOT NULL DEFAULT ''`,
-	`ALTER TABLE judgements ADD COLUMN falsify TEXT NOT NULL DEFAULT ''`,
-	`ALTER TABLE judgements ADD COLUMN review_on TEXT NOT NULL DEFAULT ''`,
-	`ALTER TABLE judgements ADD COLUMN falsify_rules TEXT NOT NULL DEFAULT '[]'`,
-	`ALTER TABLE judgements ADD COLUMN snapshot_json TEXT NOT NULL DEFAULT '{}'`,
-	`ALTER TABLE ai_diagnosis ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'`,
-	// Chinese names, filled once by scripts/zh_names.py (Wikidata).
-	// Intrinsic-value assumptions the person set on the detail page; cik 0 holds the defaults.
-	`CREATE TABLE IF NOT EXISTS value_params (cik INTEGER PRIMARY KEY, json TEXT NOT NULL, updated_at TEXT NOT NULL)`,
-	`CREATE TABLE IF NOT EXISTS company_zh (cik INTEGER PRIMARY KEY, ticker TEXT NOT NULL, name_zh TEXT NOT NULL, source TEXT NOT NULL)`,
-}
 
 const judgementCols = `cik,ticker,verdict,note,worry,why,falsify,review_on,updated_at,falsify_rules,snapshot_json`
 
@@ -87,27 +73,28 @@ type Judgement struct {
 
 // Summary is the list-view projection of an Evaluation.
 type Summary struct {
-	CIK         int           `json:"cik"`
-	Ticker      string        `json:"ticker"`
-	Name        string        `json:"name"`
-	NameZh      string        `json:"nameZh,omitempty"`
-	Sector      string        `json:"sector"`
-	Industry    string        `json:"industry"`
-	Currency    string        `json:"currency"`
-	Stage       int           `json:"stage"`
-	Score       float64       `json:"score"`
-	Quality     float64       `json:"quality"`
-	MarketCap   *float64      `json:"marketCap"`
-	Drawdown    *float64      `json:"drawdown"`
-	FCFYield    *float64      `json:"fcfYield"`
-	Percentile  *float64      `json:"percentile"`
-	Upside      *float64      `json:"upside"`
-	Downside    *float64      `json:"downside"`
-	Convexity   *float64      `json:"convexity"`
-	FailedCheck string        `json:"failedCheck"` // first failing check, i.e. where it stopped
-	Hints       []screen.Hint `json:"hints"`
-	Judgement   *Judgement    `json:"judgement,omitempty"`
-	AI          *AIBrief      `json:"ai,omitempty"`
+	CIK          int           `json:"cik"`
+	Ticker       string        `json:"ticker"`
+	Name         string        `json:"name"`
+	NameZh       string        `json:"nameZh,omitempty"`
+	Sector       string        `json:"sector"`
+	Industry     string        `json:"industry"`
+	Currency     string        `json:"currency"`
+	Stage        int           `json:"stage"`
+	Score        float64       `json:"score"`
+	Quality      float64       `json:"quality"`
+	MarketCap    *float64      `json:"marketCap"`
+	Drawdown     *float64      `json:"drawdown"`
+	FCFYield     *float64      `json:"fcfYield"`
+	Percentile   *float64      `json:"percentile"`
+	Upside       *float64      `json:"upside"`
+	Downside     *float64      `json:"downside"`
+	Convexity    *float64      `json:"convexity"`
+	FailedReason string        `json:"failedReason,omitempty"`
+	FailedCheck  string        `json:"failedCheck"` // first failing check, i.e. where it stopped
+	Hints        []screen.Hint `json:"hints"`
+	Judgement    *Judgement    `json:"judgement,omitempty"`
+	AI           *AIBrief      `json:"ai,omitempty"`
 }
 
 func Open(path string) (*Store, error) {
@@ -119,10 +106,16 @@ func Open(path string) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, err
 	}
+	if _, err := db.Exec(ThresholdsSchema); err != nil {
+		return nil, err
+	}
 	if _, err := db.Exec(alertsSchema); err != nil {
 		return nil, err
 	}
 	if _, err := db.Exec(aiSchema); err != nil {
+		return nil, err
+	}
+	if _, err := db.Exec(aiJobsSchema); err != nil {
 		return nil, err
 	}
 	if _, err := db.Exec(skillsSchema); err != nil {
@@ -131,12 +124,16 @@ func Open(path string) (*Store, error) {
 	if _, err := db.Exec(quarterlySchema); err != nil {
 		return nil, err
 	}
-	for _, m := range migrations {
-		_, _ = db.Exec(m)
+	st := &Store{db}
+	if err := st.migrate(); err != nil {
+		return nil, err
+	}
+	if err := st.RecoverRunningAIJobs(); err != nil {
+		return nil, err
 	}
 	// A process that died mid-run leaves a run marked running forever.
 	_, err = db.Exec(`UPDATE runs SET status='failed', message='进程中断' WHERE status='running'`)
-	return &Store{db}, err
+	return st, err
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -180,10 +177,17 @@ func (s *Store) SaveEvaluations(runID int64, evals []*screen.Evaluation) error {
 	if err != nil {
 		return err
 	}
+	ts := now()
 	for _, e := range evals {
+		if err := e.Seal(); err != nil {
+			return err
+		}
 		sum, _ := json.Marshal(Summarize(e))
 		det, _ := json.Marshal(e)
 		if _, err := stmt.Exec(runID, e.CIK, e.Ticker, e.Stage, e.Score, string(sum), string(det)); err != nil {
+			return err
+		}
+		if err := upsertCompanyTx(tx, e, "screen", ts); err != nil {
 			return err
 		}
 	}
@@ -200,6 +204,24 @@ func Summarize(e *screen.Evaluation) Summary {
 	for _, c := range e.Checks {
 		if !c.Pass {
 			s.FailedCheck = c.Name
+			switch c.Name {
+			case "净债务/平均FCF":
+				if e.Quality.NetDebtToFCF == nil {
+					s.FailedReason = c.Value
+				} else {
+					s.FailedReason = "净债务倍数过高"
+				}
+			case "凸性", "估值数据":
+				s.FailedReason = c.Value
+			case "P/FCF 历史分位":
+				if v := e.Valuation; v != nil && v.Percentile == nil {
+					if v.Multiple == nil {
+						s.FailedReason = "常态 FCF 非正或缺失"
+					} else {
+						s.FailedReason = "有效历史不足 36 个月"
+					}
+				}
+			}
 			break
 		}
 	}
@@ -245,6 +267,10 @@ func (s *Store) Summaries(runID int64, minStage int) ([]Summary, error) {
 		var sum Summary
 		if err := json.Unmarshal([]byte(raw), &sum); err != nil {
 			return nil, err
+		}
+		if sum.Stage < 1 {
+			sum.Convexity, sum.Upside = nil, nil
+			sum.Score = sum.Quality * 0.5
 		}
 		if jc.Valid {
 			sum.Judgement = &Judgement{CIK: int(jc.Int64), Ticker: jt.String, Verdict: jv.String, Note: jn.String, Worry: jw.String,
@@ -419,11 +445,34 @@ func (s *Store) ValueParams(cik int) (json.RawMessage, error) {
 
 // SaveValueParams stores (or, with nil, clears) the assumptions for cik.
 func (s *Store) SaveValueParams(cik int, raw json.RawMessage) error {
-	if raw == nil {
-		_, err := s.db.Exec(`DELETE FROM value_params WHERE cik=?`, cik)
+	return saveValueParams(s.db, cik, raw)
+}
+
+// SaveDefaultAndCompanyParams promotes shared assumptions and replaces the
+// company's remaining overrides as one all-or-nothing edit.
+func (s *Store) SaveDefaultAndCompanyParams(cik int, defaults, company json.RawMessage) error {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`INSERT INTO value_params(cik, json, updated_at) VALUES(?,?,?)
+	defer tx.Rollback()
+	if err := saveValueParams(tx, 0, defaults); err != nil {
+		return err
+	}
+	if err := saveValueParams(tx, cik, company); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func saveValueParams(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, cik int, raw json.RawMessage) error {
+	if raw == nil {
+		_, err := db.Exec(`DELETE FROM value_params WHERE cik=?`, cik)
+		return err
+	}
+	_, err := db.Exec(`INSERT INTO value_params(cik, json, updated_at) VALUES(?,?,?)
 		ON CONFLICT(cik) DO UPDATE SET json=excluded.json, updated_at=excluded.updated_at`, cik, string(raw), now())
 	return err
 }

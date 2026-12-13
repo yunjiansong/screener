@@ -7,6 +7,8 @@ package alerts
 import (
 	"fmt"
 	"math"
+
+	"stockscreener/internal/screen"
 )
 
 // Rules are thresholds; nil (or false) disables a rule. Per-company overrides are merged over
@@ -23,6 +25,21 @@ type Rules struct {
 	StageDrop  *bool    `json:"stageDrop,omitempty"`  // fell out of the layer it was in when added
 	NewQuarter *bool    `json:"newQuarter,omitempty"` // a new 10-Q / annual report changed the data basis
 	Review     *bool    `json:"review,omitempty"`     // your "下次复查" date has arrived
+}
+
+// Validate uses the same units as stored rules. Zero also disables an override.
+func (r Rules) Validate() error {
+	for _, v := range []*float64{r.DailyDrop, r.Drawdown} {
+		if v != nil && (*v < -1 || *v > 0) {
+			return fmt.Errorf("跌幅和回撤应在 -100%% 到 0%% 之间")
+		}
+	}
+	for _, v := range []*float64{r.PriceBelow, r.PriceAbove, r.NewsMove, r.Multiple} {
+		if v != nil && *v < 0 {
+			return fmt.Errorf("价格、新闻异动幅度和估值倍数不能为负数")
+		}
+	}
+	return nil
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -123,28 +140,23 @@ func levelConditions(r Rules, s Snapshot) []Condition {
 
 // rePrice scales the screen's valuation to a new price (market cap moves with the price;
 // normalized FCF and the multiple history stay as of the screen).
-func rePrice(price, screenPrice, screenMcap, normFCF, high5y, maxTarget float64, median *float64, history []float64) (mcap float64, multiple, yield, percentile, upside *float64, drawdown float64) {
-	mcap = screenMcap * price / screenPrice
-	high := math.Max(high5y, price)
+func rePrice(price float64, v *screen.Valuation, maxTarget float64) (mcap float64, multiple, yield, percentile, upside *float64, drawdown float64) {
+	mcap = v.MarketCapUSD * (price / v.Price)
+	high := math.Max(v.High5y, price)
 	drawdown = price/high - 1
-	if normFCF <= 0 {
+	if v.NormFCFUSD <= 0 {
 		return
 	}
-	m := mcap / normFCF
-	y := normFCF / mcap
+	m := mcap / v.NormFCFUSD
+	y := v.NormFCFUSD / mcap
 	multiple, yield = &m, &y
-	if len(history) > 0 {
-		below := 0
-		for _, h := range history {
-			if h <= m {
-				below++
-			}
+	percentile = v.PercentileAtPrice(price)
+	if v.Median != nil {
+		// Price alerts use the same cap as the underlying valuation snapshot.
+		if v.MaxTargetMultiple > 0 {
+			maxTarget = v.MaxTargetMultiple
 		}
-		p := float64(below) / float64(len(history))
-		percentile = &p
-	}
-	if median != nil {
-		u := math.Min(*median, maxTarget)/m - 1
+		u := math.Min(*v.Median, maxTarget)/m - 1
 		upside = &u
 	}
 	return

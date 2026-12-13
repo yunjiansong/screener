@@ -84,6 +84,7 @@ export interface Summary {
   downside: number | null;
   convexity: number | null;
   failedCheck: string;
+  failedReason?: string;
   hints: Hint[] | null;
   judgement?: Judgement;
   ai?: AIBrief; // latest AI results (rollup, per engine, X sentiment)
@@ -97,6 +98,28 @@ export interface Funnel {
   convexity: number;
   marketFetched: number;
   seconds: number;
+}
+
+export interface ScreenThresholds {
+  quality: {
+    minYears: number; maxStaleMonths: number; minFcfPositive5: number;
+    minFcfMargin: number; minOpMargin: number; minRevenueCagr: number;
+    maxNetDebtToFcf: number; minScore: number;
+  };
+  dislocation: {
+    minMarketCapUsd: number; maxDrawdown: number; maxPercentile: number;
+    minFcfYield: number; minFcfRetention: number; minRevenueRetain: number; minLatestFcf: number;
+  };
+  convexity: {
+    minRatio: number; minUpside: number; maxDownside: number;
+    maxTargetMultiple: number; troughMultiple: number;
+  };
+}
+
+export interface ThresholdSettingsData {
+  values: ScreenThresholds;
+  defaults: ScreenThresholds;
+  revision: string;
 }
 
 export interface Run {
@@ -118,12 +141,20 @@ export interface Check {
   near?: boolean; // passed, but close to the threshold
 }
 
+export const isCoreCheck = (c: Check) => !/^(趋势|去劣|预警)：/.test(c.name);
+
 export interface Year {
+  filingCapex?: {quarter_end_date:string;capex:number;source_note:string}[];
+  overrides?: {quarter_end_date:string;source_note:string}[];
+  missingCapex?: string[];
+  dataIssue?: string; sbc?: number; netCashQoQ?: number;
   source?: "yahoo"; // TTM summed from Yahoo quarterly figures (foreign filers)
   end: string;
   revenue?: number;
+  priorRevenue?: number;
   grossProfit?: number;
   opIncome?: number;
+  pretax?: number;
   netIncome?: number;
   ocf?: number;
   capex?: number;
@@ -132,7 +163,9 @@ export interface Year {
   fcf?: number;
   shares?: number;
   cash?: number;
+  cashIncludesRestricted?: boolean;
   debt?: number;
+  liabilities?: number;
   equity?: number;
 }
 
@@ -144,11 +177,14 @@ export interface Point {
 }
 
 export interface Valuation {
+  troughMultiple?: number; maxTargetMultiple?: number;
+  ownerMultiple?: number; ownerMedian?: number; ownerPercentile?: number; downsidePrice?: number; cashCredit?: number; reserveRate?: number; cashFactor?: number; anchorCut?: boolean;
   price: number;
   high5y: number;
   drawdown: number;
   marketCapUsd: number;
   marketCapEstimated: boolean;
+  marketCapBasis?: string;
   normFcfUsd: number;
   fcfYield: number | null;
   multiple: number | null;
@@ -167,6 +203,9 @@ export interface Valuation {
 }
 
 export interface Evaluation {
+  quote?: {price: number; date: string; marketCapUsd?: number; marketCapEstimated?: boolean; drawdown?: number; high5y?: number};
+  filingHash?: string;
+  snapshotId?: string;
   cik: number;
   ticker: string;
   name: string;
@@ -186,6 +225,7 @@ export interface Evaluation {
     revenueCagr?: number | null;
     shareChange?: number | null;
     netCash?: boolean;
+    netCashFloor?: number;
   };
   valuation?: Valuation;
   checks: Check[];
@@ -197,7 +237,21 @@ export interface Evaluation {
   fx?: number; // reporting-currency units per USD for the latest period (non-USD reporters)
 }
 
+export function sameFiling(
+  row: { filingHash?: string; snapshotId?: string },
+  cur?: { filingHash?: string; snapshotId?: string } | null,
+): boolean {
+  if (!cur) return false;
+  if (cur.filingHash && row.filingHash) return row.filingHash === cur.filingHash;
+  return !!cur.snapshotId && row.snapshotId === cur.snapshotId;
+}
+
+export function hasSnapshot(e?: { filingHash?: string; snapshotId?: string } | null): boolean {
+  return !!(e?.filingHash || e?.snapshotId);
+}
+
 export interface Metric {
+  key?: string;
   name: string;
   value: number | null;
   asOf: string;
@@ -208,10 +262,10 @@ export interface Metric {
 }
 
 export interface Analysis {
-  groups: { title: string; metrics: Metric[] }[];
+  groups: { key?: string; title: string; asOf?: string; metrics: Metric[] }[];
   fscore: { value: number; max: number; items: { name: string; pass: boolean }[]; period: string } | null;
   zscore: { value: number; zone: "safe" | "grey" | "distress" } | null;
-  reverseDcf: { impliedGrowth: number; discount: number; terminal: number; years: number; histRevenue: number | null; histFcf: number | null; evUsd?: number; byMarketCap?: number | null } | null;
+  reverseDcf: { impliedGrowth: number | null; discount: number; terminal: number; years: number; histRevenue: number | null; histFcf: number | null; evUsd?: number; byMarketCap?: number | null } | null;
   value?: ValueInputs;
 }
 
@@ -286,17 +340,29 @@ async function json<T>(res: Response): Promise<T> {
 }
 
 export const api = {
+  thresholds: async () => {
+    const response = await fetch("/api/admin/thresholds", { cache: "no-store" });
+    if (response.status === 404) throw new Error("当前服务版本较旧。请在原启动窗口按 Control+C 停止服务，重新打开 start.command 后重试。");
+    return json<ThresholdSettingsData>(response);
+  },
+  saveThresholds: (values: ScreenThresholds, revision: string) =>
+    fetch("/api/admin/thresholds", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ values, revision }),
+    }).then(r => json<ThresholdSettingsData>(r)),
   status: () => fetch("/api/status").then((r) => json<{ latest: Run | null; lastDone: Run | null }>(r)),
   companies: (minStage: number) =>
-    fetch(`/api/companies?minStage=${minStage}`).then((r) => json<{ run: Run | null; items: Summary[] }>(r)),
+    fetch(`/api/companies?minStage=${minStage}`).then((r) => json<{ run: Run | null; items: Summary[]; runThresholds?: ScreenThresholds | null; thresholdsChanged?: boolean }>(r)),
   company: (ticker: string) =>
     fetch(`/api/companies/${encodeURIComponent(ticker)}`)
       .then((r) => json<{ evaluation: Evaluation; judgement: Judgement | null; run: Run; watching: boolean; nameZh?: string }>(r))
       .then((r) => ({ ...r, evaluation: { ...r.evaluation, nameZh: r.nameZh || undefined } })),
   peers: (ticker: string) => fetch(`/api/companies/${encodeURIComponent(ticker)}/peers`).then((r) => json<Peers>(r)),
-  startRun: async () => {
-    const r = await fetch("/api/runs", { method: "POST" });
-    if (!r.ok && r.status !== 409) throw new Error(await r.text());
+  startRun: async (revision?: string) => {
+    const r = await fetch("/api/runs", {
+      method: "POST", headers: revision ? { "X-Threshold-Revision": revision } : undefined,
+    });
+    if (!r.ok) throw new Error(await r.text());
   },
   saveJudgement: (cik: number, ticker: string, j: JudgementInput) =>
     fetch(`/api/judgements/${cik}`, {
@@ -304,7 +370,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ticker, ...j }),
     }).then((r) => json<Judgement>(r)),
-  deleteJudgement: (cik: number) => fetch(`/api/judgements/${cik}`, { method: "DELETE" }),
+  deleteJudgement: (cik: number) => send(`/api/judgements/${cik}`, "DELETE"),
   home: () => fetch("/api/home").then((r) => json<HomeData>(r)),
   earnings: () => fetch("/api/earnings").then((r) => json<Record<string, EarningsDate>>(r)),
   falsifyMetrics: () => fetch("/api/falsify/metrics").then((r) => json<MetricDef[]>(r)),
@@ -389,6 +455,8 @@ const checkTitleMap: Record<string, string> = {
   "凸性": "赔率测算条件",
   "上行空间": "估值修复上行空间",
   "上行空间(估值修复)": "估值修复上行空间",
+  "下行风险(低谷股东FCF)": "低谷股东现金流压力跌幅",
+  "下行风险(低谷股东FCF×10)": "低谷股东现金流压力跌幅",
   "下行风险(估值不修复且FCF再跌)": "压力情景下行幅度",
   "凸性(上行÷下行)": "赔率不对称性（上行 ÷ 下行）",
   "趋势：TTM 毛利率 − 5 年中位": "近期毛利率 vs 5 年常态",
@@ -404,13 +472,13 @@ const checkTitleMap: Record<string, string> = {
 };
 
 const failReasonMap: Record<string, string> = {
-  "年报数据年数": "财报历史不满 5 年",
+  "年报数据年数": "财报历史不足设定年限",
   "数据新鲜度": "财报数据久未更新",
   "近5年FCF为正": "现金流造血不稳定",
   "FCF利润率(中位)": "现金流利润率偏薄",
   "营业利润率(中位)": "主业营业利润率偏低",
   "收入5年复合增速": "长期营收持续萎缩",
-  "净债务/平均FCF": "有息债务负担过重",
+  "净债务/平均FCF": "净债务倍数未达标或数据不足",
   "质量分": "生意质地总分未过线",
   "行业适用": "金融或地产（不适用 FCF）",
   "估值数据": "缺少有效行情或市值",
@@ -421,9 +489,11 @@ const failReasonMap: Record<string, string> = {
   "基本面未坏: FCF": "近 3 年现金流下台阶",
   "基本面未坏: 最新年FCF": "近期现金流大幅滑坡",
   "基本面未坏: 收入": "近期营收明显缩水",
-  "凸性": "估值历史不满 3 年",
+  "凸性": "赔率测算条件不足",
   "上行空间": "估值修复空间不足",
   "上行空间(估值修复)": "估值修复空间不足",
+  "下行风险(低谷股东FCF)": "压力情景下跌幅过大",
+  "下行风险(低谷股东FCF×10)": "压力情景下跌幅过大",
   "下行风险(估值不修复且FCF再跌)": "极端压力下回撤过大",
   "凸性(上行÷下行)": "赔率还不够划算",
 };
@@ -451,6 +521,22 @@ export function money(v: number | null | undefined, currency = "USD", fx?: numbe
   return `${compact(v)}${label || "（币种未知）"}`;
 }
 
+// A service reading a newer sealed snapshot may omit optional response fields.
+// Only display the bound if the saved quality check already confirmed net cash.
+export function netCashFloor(e: Evaluation) {
+  if (e.quality?.netCashFloor != null) return e.quality.netCashFloor;
+  const y = e.ttm?.at(-1) ?? e.years?.at(-1);
+  if (!e.quality?.netCash || !y || y.debt != null || y.cashIncludesRestricted ||
+      y.cash == null || y.liabilities == null || y.liabilities < 0 || y.cash < y.liabilities) return undefined;
+  return y.cash - y.liabilities;
+}
+
+export function estimatedCapNote(e: Evaluation) {
+  const v = e.valuation;
+  if (v?.marketCapBasis) return v.marketCapBasis;
+  return e.notes?.find(note => note.startsWith("市值按 SEC 20-F")) ?? "按股价与股数估算";
+}
+
 export const hintLabel = { external: "外部扰动", internal: "基本面预警", positive: "价跌绩增" } as const;
 
 // Values this extreme are almost always a data problem (unit, ADR ratio, missing capex).
@@ -458,6 +544,7 @@ export const looksAnomalous = (s: Pick<Summary, "marketCap" | "convexity" | "fcf
   (s.marketCap != null && s.marketCap < 50e6) || (s.convexity != null && s.convexity > 100) || (s.fcfYield != null && s.fcfYield > 1);
 
 export interface Segment {
+  operatingProfit?: number;
   name: string;
   nameEn: string;
   value: number;
@@ -489,7 +576,16 @@ export interface Profile {
   background: { facts: { label: string; value: string }[] | null; text: string; original: string; translated: boolean; url: string; factsUrl: string } | null;
   attention: { series: AttentionSeries[] | null } | null;
   holdings: Holdings | null;
-  revenue: { periodEnd: string; currency: string; total: number; breakdowns: Breakdown[] | null; form: string; url: string } | null;
+  revenue: {
+    profitConcept?: string;
+    consolidatedOperatingIncome?: number | null;
+    periodEnd: string;
+    currency: string;
+    total: number;
+    breakdowns: Breakdown[] | null;
+    form: string;
+    url: string;
+  } | null;
   news: NewsItem[] | null;
   newsLang: "zh" | "en" | "";
   newsHidden: number;
@@ -594,7 +690,7 @@ export const alertsApi = {
 // ---------- AI diagnosis ----------
 
 export type Stance = "mispriced" | "fair" | "trap" | "unclear";
-export type AIKind = "diagnosis" | "rollup" | "xpulse";
+export type AIKind = "moat" | "diagnosis" | "rollup" | "xpulse";
 export type EngineName = "codex" | "claude" | "agy" | "grok";
 
 export interface Moat {
@@ -608,6 +704,7 @@ export interface Moat {
 }
 
 export interface DiagnosisResult {
+  confirmation_signals?: {text:string;metric_key:string;operator:FalsifyRule["op"];threshold:number}[];
   moats?: Moat[]; // Older stored diagnoses predate the moat schema.
 
   stance: Stance;
@@ -679,6 +776,8 @@ export interface XPulseResult {
 }
 
 export interface DiagnosisRow<R = unknown> {
+  filingHash?: string;
+  snapshotId?: string;
   id: number;
   cik: number;
   ticker: string;
@@ -745,12 +844,14 @@ export interface AIBrief {
 }
 
 export interface BatchStatus {
+  id?: number;
+  status?: "running" | "cancelling" | "done" | "cancelled";
   started: string;
   finished?: string;
   engines: EngineName[];
   xpulse: boolean;
   rollup: boolean;
-  companies: { cik: number; ticker: string; step: "waiting" | "xpulse" | "diagnosis" | "rollup" | "done"; errors?: string[] }[];
+  companies: { cik: number; ticker: string; step: "waiting" | "xpulse" | "diagnosis" | "rollup" | "done" | "cancelled"; errors?: string[] }[];
 }
 
 // Engines used only when the person triggers them (limited quota): never in batch / scheduled / automatic runs.
@@ -761,7 +862,7 @@ export const engineShort: Record<EngineName, string> = { codex: "ChatGPT", claud
 export const stanceLabel: Record<Stance, string> = { mispriced: "错杀", fair: "定价合理", trap: "价值陷阱", unclear: "看不清" };
 export const stanceChip: Record<Stance, string> = { mispriced: "positive", fair: "neutral", trap: "internal", unclear: "warn" };
 export const triggerLabel = (t: string) =>
-  t === "manual" ? "手动" : t === "schedule" ? "定期" : t === "auto" ? "自动汇总" : t.startsWith("alert:") ? `提醒触发：${t.slice(6)}` : t;
+  t === "manual" ? "手动" : t === "batch" ? "批量" : t === "schedule" ? "定期" : t === "auto" ? "自动汇总" : t.startsWith("alert:") ? `提醒触发：${t.slice(6)}` : t;
 
 let statusCache: Promise<AIStatus> | null = null;
 
@@ -779,11 +880,19 @@ export const aiApi = {
     }),
   remove: (id: number) => send(`/api/diagnoses/${id}`, "DELETE"),
   status: (fresh = false) => {
-    if (fresh || !statusCache) statusCache = fetch("/api/ai/status").then((r) => json<AIStatus>(r));
+    // Older servers only understand light=1. Never let page loads run their CLI probes.
+    if (fresh || !statusCache) {
+      const request = fetch("/api/ai/status?light=1&engines=local")
+        .then(r => json<AIStatus>(r))
+        .then(st => ({ ...st, engines: st.engines ?? [] }));
+      statusCache = request;
+      request.catch(() => { if (statusCache === request) statusCache = null; });
+    }
     return statusCache;
   },
   saveSettings: (s: AISettings) => send("/api/ai/settings", "PUT", s).then(() => { statusCache = null; }),
   batch: (body: { top?: number; tickers?: string[]; engines: EngineName[]; xpulse: boolean; rollup: boolean }) => send("/api/ai/batch", "POST", body),
+  cancelBatch: () => send("/api/ai/batch", "DELETE"),
 };
 
 export type PeerMetric = "grossMargin" | "opMargin" | "fcfMargin" | "revenueCagr" | "roic" | "fcfYield" | "multiple" | "drawdown";
@@ -853,7 +962,8 @@ export const valueApi = {
   get: (ticker: string) =>
     fetch(`/api/companies/${encodeURIComponent(ticker)}/value-params`).then((r) => json<{ company: ValueParams | null; default: ValueParams | null }>(r)),
   save: (ticker: string, p: ValueParams | null) => send(`/api/companies/${encodeURIComponent(ticker)}/value-params`, "PUT", p),
-  saveDefault: (p: ValueParams | null) => send("/api/value-params/default", "PUT", p),
+  promote: (ticker: string, defaults: ValueParams, company: ValueParams | null) =>
+    send(`/api/companies/${encodeURIComponent(ticker)}/value-params/default`, "PUT", { default: defaults, company }),
 };
 
 // ---------- skills: the person's own analysis templates, run over facts only ----------
@@ -861,12 +971,16 @@ export const valueApi = {
 export type IncludeKey = "screen" | "judgement" | "lastAI" | "xpulse";
 export const includeLabel: Record<IncludeKey, { label: string; tip: string }> = {
   screen: { label: "筛选结果", tip: "通过层数、检查项、系统线索及上下行/凸性" },
-  judgement: { label: "我的判断", tip: "右栏的结论、担忧、理由与证伪条件" },
+  judgement: { label: "我的判断", tip: "「我的判断」中的结论、担忧、理由与证伪条件" },
   lastAI: { label: "上次 AI 诊断", tip: "最近一次诊断的结论、信心与摘要" },
   xpulse: { label: "X 舆情", tip: "近 10 天内 Grok 搜到的 X 观点汇总" },
 };
 
 export interface Skill {
+  templateId?: string;
+  category?: "research" | "tracking";
+  blindPrice?: boolean;
+  requiresL4?: boolean;
   id: number;
   name: string;
   description: string;
@@ -880,6 +994,8 @@ export interface Skill {
 export type SkillInput = Pick<Skill, "name" | "description" | "instructions" | "include" | "engine">;
 
 export interface SkillRun {
+  filingHash?: string;
+  snapshotId?: string;
   id: number;
   skillId: number;
   skillName: string;
@@ -910,7 +1026,7 @@ const textOf = async (r: Response) => {
 };
 
 export const skillApi = {
-  list: () => fetch("/api/skills").then((r) => json<{ items: Skill[] }>(r)),
+  list: (builtins=false) => fetch("/api/skills"+(builtins?"?templates=1":"")).then((r) => json<{ items: Skill[] }>(r)),
   create: (s: SkillInput) => send("/api/skills", "POST", s) as Promise<Skill>,
   update: (id: number, s: SkillInput) => send(`/api/skills/${id}`, "PUT", s) as Promise<Skill>,
   remove: (id: number) => send(`/api/skills/${id}`, "DELETE"),

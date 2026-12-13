@@ -8,12 +8,12 @@ import "stockscreener/internal/model"
 // themselves run in the browser, so the person can change assumptions without a re-run.
 type ValueInputs struct {
 	Price         float64  `json:"price"`
-	FCF           float64  `json:"fcf"`           // normalized FCF per share (same basis as the FCF yield)
+	FCF           float64  `json:"fcf"`           // conservative FCF per share (same basis as the FCF yield)
 	LatestFCF     *float64 `json:"latestFcf"`     // latest 12-month FCF per share
 	EPS           *float64 `json:"eps"`           // average net income per share over the same periods
 	LatestEPS     *float64 `json:"latestEps"`     // latest 12-month net income per share
 	BookValue     *float64 `json:"bookValue"`     // shareholders' equity per share, latest
-	NetCash       float64  `json:"netCash"`       // (cash + short-term investments − debt) per share
+	NetCash       float64  `json:"netCash"`       // credited excess cash less debt per share, using the valuation policy
 	HistFCFGrowth *float64 `json:"histFcfGrowth"` // 5-year FCF CAGR (both ends positive)
 	HistRevGrowth *float64 `json:"histRevGrowth"` // 5-year revenue CAGR
 	Median        *float64 `json:"medianMultiple"`
@@ -28,7 +28,7 @@ func valueInputs(c *model.Company, v *Valuation, fx float64, dcf *ReverseDCF) *V
 	per := func(local float64) float64 { return local / fx / shares }
 	latest := c.Latest()
 	out := &ValueInputs{Price: v.Price, FCF: v.NormFCFUSD / shares, Median: v.Median, P10: v.P10,
-		NetCash: per(orZero(latest.Cash) - orZero(latest.Debt))}
+		NetCash: v.CashCredit / shares}
 	if latest.FCF != nil {
 		out.LatestFCF = model.F(per(*latest.FCF))
 	}

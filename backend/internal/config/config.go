@@ -19,22 +19,31 @@ type Quality struct {
 }
 
 type Dislocation struct {
-	ExcludeSectors   []string `json:"excludeSectors"` // generic FCF metrics do not fit banks/insurers/REITs
-	MinMarketCapUSD  float64  `json:"minMarketCapUsd"`
-	MaxDrawdown      float64  `json:"maxDrawdown"`      // price vs 5y high, e.g. -0.30
-	MaxPercentile    float64  `json:"maxPercentile"`    // current P/FCF vs own history
-	MinFCFYield      float64  `json:"minFcfYield"`      // normalized FCF / market cap
-	MinFCFRetention  float64  `json:"minFcfRetention"`  // last-3y avg FCF vs prior years
-	MinRevenueRetain float64  `json:"minRevenueRetain"` // latest revenue vs best of last 3 years
-	MinLatestFCF     float64  `json:"minLatestFcf"`     // latest-year FCF vs 3y average: averages hide a fresh collapse
+	ExcludeSectors []string `json:"excludeSectors"` // generic FCF metrics do not fit banks/insurers/REITs
+	DislocationLimits
+}
+
+type DislocationLimits struct {
+	MinMarketCapUSD  float64 `json:"minMarketCapUsd"`
+	MaxDrawdown      float64 `json:"maxDrawdown"`      // price vs 5y high, e.g. -0.20
+	MaxPercentile    float64 `json:"maxPercentile"`    // current P/FCF vs own history
+	MinFCFYield      float64 `json:"minFcfYield"`      // normalized FCF / market cap
+	MinFCFRetention  float64 `json:"minFcfRetention"`  // last-3y avg FCF vs prior years
+	MinRevenueRetain float64 `json:"minRevenueRetain"` // latest revenue vs best of last 3 years
+	MinLatestFCF     float64 `json:"minLatestFcf"`     // latest-year FCF vs 3y average: averages hide a fresh collapse
 }
 
 type Convexity struct {
+	ReviewedCashAllocators []string `json:"reviewedCashAllocators,omitempty"` // governance and acquisition discipline checked by the analyst
+	ConvexityLimits
+}
+
+type ConvexityLimits struct {
 	MinRatio          float64 `json:"minRatio"`          // upside / downside
 	MinUpside         float64 `json:"minUpside"`         // re-rating to the target multiple
 	MaxDownside       float64 `json:"maxDownside"`       // downside case may lose at most this much (e.g. -0.6)
 	MaxTargetMultiple float64 `json:"maxTargetMultiple"` // cap on the target P/FCF: ex-growth stocks rarely regain old peaks
-	FCFShock          float64 `json:"fcfShock"`          // downside case also assumes FCF falls this much
+	TroughMultiple    float64 `json:"troughMultiple"`    // multiple applied to trough owner FCF
 }
 
 type Config struct {
@@ -63,9 +72,9 @@ func Default() Config {
 		Quality: Quality{MinYears: 5, MaxStaleMonths: 18, MinFCFPositive5: 4, MinFCFMargin: 0.05,
 			MinOpMargin: 0.08, MinRevenueCAGR: -0.03, MaxNetDebtToFCF: 4, MinScore: 50},
 		Dislocation: Dislocation{ExcludeSectors: []string{"Financial Services", "Real Estate"},
-			MinMarketCapUSD: 1e9, MaxDrawdown: -0.30, MaxPercentile: 0.30, MinFCFYield: 0.04,
-			MinFCFRetention: 0.8, MinRevenueRetain: 0.9, MinLatestFCF: 0.5},
-		Convexity: Convexity{MinRatio: 2, MinUpside: 0.4, MaxDownside: -0.6, MaxTargetMultiple: 30, FCFShock: 0.2},
+			DislocationLimits: DislocationLimits{MinMarketCapUSD: 1e9, MaxDrawdown: -0.20, MaxPercentile: 0.30, MinFCFYield: 0.04,
+				MinFCFRetention: 0.8, MinRevenueRetain: 0.9, MinLatestFCF: 0.5}},
+		Convexity: Convexity{ConvexityLimits: ConvexityLimits{MinRatio: 2, MinUpside: 0.4, MaxDownside: -0.6, MaxTargetMultiple: 30, TroughMultiple: 10}},
 	}
 }
 

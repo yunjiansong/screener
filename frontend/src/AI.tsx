@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { useUnsavedChanges } from "./useUnsavedChanges";
 import {
   AIKind,
   AIBrief,
@@ -100,12 +101,26 @@ export function useDiagnoses(ticker: string) {
   return { items, pending: jobs, error, request, remove, has };
 }
 
-export function useStatus() {
+export function useEngineStatus(fresh = false) {
   const [status, setStatus] = useState<AIStatus | null>(null);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    aiApi.status().then(setStatus).catch(() => setStatus(null));
-  }, []);
-  return status;
+    let current = true;
+    aiApi.status(fresh || attempt > 0)
+      .then(st => { if (current) setStatus(st); })
+      .catch(err => { if (current) setError(String(err.message ?? err)); });
+    return () => { current = false; };
+  }, [fresh, attempt]);
+  const retry = () => {
+    setError("");
+    setStatus(null);
+    setAttempt(i => i + 1);
+  };
+  const notice = error
+    ? <span className="small error" role="alert">无法读取 AI 设置 · {error} <button className="link" onClick={retry}>重试</button></span>
+    : !status ? <span className="small muted" role="status">正在检查本机 AI 命令…</span> : null;
+  return { status, notice, retry };
 }
 
 export function Running({ jobs }: { jobs: UIJob[] }) {
@@ -119,7 +134,7 @@ export function Running({ jobs }: { jobs: UIJob[] }) {
     return () => clearInterval(timer);
   }, [busy]);
   if (!jobs.length) return null;
-  const what = { diagnosis: "诊断", rollup: "汇总", xpulse: "搜索 X" } as const;
+  const what = { moat:"护城河", diagnosis: "诊断", rollup: "汇总", xpulse: "搜索 X" } as const;
   return (
     <div className="ai-running" role="status" aria-live="polite">
       <span className="spinner" />
@@ -185,30 +200,35 @@ function RollupView({ d }: { d: DiagnosisRow<RollupResult> }) {
   );
 }
 
-function EnginePicker({ status, value, onChange, exclude }: { status: AIStatus | null; value: EngineName; onChange: (e: EngineName) => void; exclude?: EngineName[] }) {
-  const engines = (status?.engines ?? []).filter((e) => !exclude?.includes(e.name));
+export const noEngineList = "服务未返回引擎列表，请检查本机服务是否已更新并重启。";
+
+function diagnosisEngines(status: AIStatus | null) {
+  return (status?.engines ?? []).filter(e => e.name !== "grok");
+}
+
+function EnginePicker({ status, value, onChange, settings }: { status: AIStatus | null; value: EngineName; onChange: (e: EngineName) => void; settings?: boolean }) {
+  const engines = diagnosisEngines(status);
   return (
-    <select className="engine" value={value} onChange={(e) => onChange(e.target.value as EngineName)} aria-label="AI 引擎">
-      {engines.length === 0 && <option value={value}>{value}</option>}
+    <select className={settings ? undefined : "engine"} value={value} disabled={!engines.some(e => e.available)}
+      onChange={(e) => onChange(e.target.value as EngineName)} aria-label={settings ? "默认引擎" : "AI 引擎"}>
+      {!engines.some(e => e.name === value) && <option value={value} disabled>{engineShort[value]}{status && "（不可用）"}</option>}
       {engines.map((e) => (
         <option key={e.name} value={e.name} disabled={!e.available}>
-          {e.label}{e.available ? "" : "（不可用）"}{manualOnly.includes(e.name) ? " · 仅手动" : ""}{status?.settings.engine === e.name ? " · 默认" : ""}
+          {e.label}{e.available ? "" : "（不可用）"}{manualOnly.includes(e.name) ? " · 仅手动" : ""}{!settings && status?.settings.engine === e.name ? " · 默认" : ""}
         </option>
       ))}
     </select>
   );
 }
 
-export function AIDiagnosisCard({ ticker, ai }: { ticker: string; ai: ReturnType<typeof useDiagnoses> }) {
+export function AIDiagnosisCard({ ticker, ai, embedded=false }: { embedded?:boolean; ticker: string; ai: ReturnType<typeof useDiagnoses> }) {
   const { items, pending, error, request, remove, has } = ai;
-  const status = useStatus();
-  const [engine, setEngine] = useState<EngineName>("codex");
+  const { status, notice, retry } = useEngineStatus();
+  const [pickedEngine, setEngine] = useState<EngineName | null>(null);
+  const engine = pickedEngine ?? status?.settings.engine ?? "codex";
   const [tab, setTab] = useState<EngineName | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
   const [copyMsg, setCopyMsg] = useState("");
-  useEffect(() => {
-    if (status) setEngine(status.settings.engine);
-  }, [status]);
   useEffect(() => {
     setSelected(null);
     setTab(null);
@@ -217,15 +237,16 @@ export function AIDiagnosisCard({ ticker, ai }: { ticker: string; ai: ReturnType
   const diags = (items ?? []).filter((d) => d.kind === "diagnosis") as DiagnosisRow<DiagnosisResult>[];
   const ok = diags.filter((d) => !d.error);
   const rollup = (items ?? []).find((d) => d.kind === "rollup" && !d.error) as DiagnosisRow<RollupResult> | undefined;
-  const lastErr = (items ?? []).find((d) => d.kind !== "xpulse");
+  const lastErr = (items ?? []).find((d) => (d.kind === "diagnosis" || d.kind === "rollup"));
   // Latest successful diagnosis per engine, in the fixed engine order.
   const latest = engineOrder.map((e) => ok.find((d) => d.engine === e)).filter(Boolean) as DiagnosisRow<DiagnosisResult>[];
   const picked = selected != null ? diags.find((d) => d.id === selected) : undefined;
   const curTab = picked?.engine ?? tab ?? latest[0]?.engine;
   const shown = picked && !picked.error ? picked : latest.find((d) => d.engine === curTab);
-  const engineOK = status?.engines.find((e) => e.name === engine)?.available ?? true;
+  const engines = diagnosisEngines(status);
+  const engineOK = engines.some(e => e.name === engine && e.available);
   const newerThanRollup = rollup ? ok.filter((d) => d.at > rollup.at).length : 0;
-  const jobs = pending.filter((p) => p.kind !== "xpulse");
+  const jobs = pending.filter((p) => (p.kind === "diagnosis" || p.kind === "rollup"));
 
   const brief = newerThanRollup === 0 && rollup ? rollup : latest.reduce<DiagnosisRow<DiagnosisResult> | undefined>((a, b) => !a || b.at > a.at ? b : a, undefined);
   const tally = latest.reduce<Record<string, number>>((m, d) => ({ ...m, [d.result.stance]: (m[d.result.stance] ?? 0) + 1 }), {});
@@ -243,21 +264,25 @@ export function AIDiagnosisCard({ ticker, ai }: { ticker: string; ai: ReturnType
 
   return (
     <div className="card">
-      <div className="card-head">
+      {!embedded && <div className="card-head">
         <strong>AI 诊断</strong>
         <span>多模型对比与历史</span>
-      </div>
+      </div>}
       <div className="ai-bar">
-        <EnginePicker status={status} value={engine} onChange={setEngine} exclude={["grok"]} />
+        <EnginePicker status={status} value={engine} onChange={setEngine} />
         <button className="btn primary" disabled={has("diagnosis", engine) || !engineOK} onClick={() => request("diagnosis", engine)}>
           {has("diagnosis", engine) ? "诊断中…" : ok.some((d) => d.engine === engine) ? "重新诊断" : "开始诊断"}
         </button>
-        <button className="btn" disabled={ok.length < 2 || has("rollup")} onClick={() => request("rollup", engine)}
+        <button className="btn" disabled={!engineOK || ok.length < 2 || has("rollup")} onClick={() => request("rollup", engine)}
           title={ok.length < 2 ? "至少 2 次成功诊断才能汇总" : "综合对比多模型与历次记录"}>
           {has("rollup") ? "汇总中…" : `综合汇总（${ok.length}）`}
         </button>
         <button className="btn" onClick={copyPrompt} title="复制完整数据与提示词">复制提示词</button>
         {copyMsg && <span className="small muted">{copyMsg}</span>}
+        {notice}
+        {status && !engineOK && <span className="small muted">
+          {!status.engines?.length ? noEngineList : engines.some(e => e.available) ? "当前引擎不可用，请选择其他引擎。" : "未找到可用的诊断引擎。"} <button className="link" onClick={retry}>重新检查</button>
+        </span>}
       </div>
       {error && <p className="error">{error}</p>}
       <Running jobs={jobs} />
@@ -268,7 +293,7 @@ export function AIDiagnosisCard({ ticker, ai }: { ticker: string; ai: ReturnType
         </p>
       )}
 
-      {brief && <section className="ai-sec">
+      {!embedded && brief && <section className="ai-sec">
         <div className="ai-verdict"><span className={`chip ${stanceChip[brief.result.stance] ?? "neutral"}`}>{stanceLabel[brief.result.stance]}</span><b>{brief.result.summary}</b></div>
         <p className="small muted">{latest.length} 个模型 · {Object.entries(tally).map(([k, n]) => `${stanceLabel[k as Stance]} ${n}`).join(" / ")}{latest.length > 1 ? Object.keys(tally).length === 1 ? " · 结论一致" : " · 存在分歧" : ""}</p>
         <Meta d={brief} />
@@ -364,8 +389,8 @@ const sentimentLabel = { bullish: "偏多", bearish: "偏空", mixed: "多空分
 
 export function XPulseCard({ ai }: { ai: ReturnType<typeof useDiagnoses> }) {
   const { items, error, request, has } = ai;
-  const status = useStatus();
-  const grok = status?.engines.find((e) => e.name === "grok");
+  const { status, notice, retry } = useEngineStatus();
+  const grok = status?.engines?.find((e) => e.name === "grok");
   const pulses = (items ?? []).filter((d) => d.kind === "xpulse");
   const ok = pulses.filter((d) => !d.error) as DiagnosisRow<XPulseResult>[];
   const [sel, setSel] = useState<number | null>(null);
@@ -387,7 +412,8 @@ export function XPulseCard({ ai }: { ai: ReturnType<typeof useDiagnoses> }) {
             {ok.map((p) => <option key={p.id} value={p.id}>{day(p.at)} · {sentimentLabel[p.result.sentiment]} {p.result.sentimentScore > 0 ? "+" : ""}{p.result.sentimentScore}</option>)}
           </select>
         )}
-        {grok && !grok.available && <span className="small muted">{grok.detail.includes("未登录") ? <>Grok 未登录：终端跑 <code>grok login</code> 后刷新。</> : grok.detail}</span>}
+        {notice}
+        {status && !grok?.available && <span className="small muted">{grok?.detail || "未找到 Grok 命令。"} <button className="link" onClick={retry}>重新检查</button></span>}
       </div>
       {error && <p className="error">{error}</p>}
       {last?.error && !has("xpulse") && <p className="error small">上次搜索失败（{when(last.at)}）：{last.error}</p>}
@@ -434,77 +460,114 @@ export function XPulseCard({ ai }: { ai: ReturnType<typeof useDiagnoses> }) {
   );
 }
 
+const positiveInteger = (value: string | number) =>
+  /^\d+$/.test(String(value)) && Number.isSafeInteger(Number(value)) && Number(value) > 0;
+
+type Limit = "intervalDays" | "maxPerDay" | "timeoutMinutes";
+type SettingsDraft = Omit<AISettings, Limit> & Record<Limit, number | string>;
+
+export function parseAISettings(s: SettingsDraft): AISettings | null {
+  if (![s.intervalDays, s.maxPerDay, s.timeoutMinutes].every(positiveInteger)) return null;
+  return { ...s, model: s.model.trim(), intervalDays: Number(s.intervalDays), maxPerDay: Number(s.maxPerDay), timeoutMinutes: Number(s.timeoutMinutes) };
+}
+
 // Settings block for the alerts settings page.
 export function AISettingsCard() {
-  const [status, setStatus] = useState<AIStatus | null>(null);
-  const [s, setS] = useState<AISettings | null>(null);
+  const { status, notice, retry } = useEngineStatus(true);
+  const [draft, setDraft] = useState<SettingsDraft | null>(null);
+  const [saved, setSaved] = useState<AISettings | null>(null);
   const [msg, setMsg] = useState("");
-  const load = useCallback(() => {
-    aiApi.status(true).then((st) => {
-      setStatus(st);
-      setS(st.settings);
-    });
-  }, []);
-  useEffect(load, [load]);
-  if (!s || !status) return <div className="card"><div className="card-head"><strong>AI 诊断</strong><span>正在检查本机 AI 命令…</span></div></div>;
+  const [busy, setBusy] = useState(false);
+  const original = saved ?? status?.settings;
+  const settings = draft && parseAISettings(draft);
+  const dirty = draft !== null && (!settings || !original || (Object.keys(settings) as (keyof AISettings)[]).some(key => settings[key] !== original[key]));
+  useUnsavedChanges(dirty);
+  if (!status) return <div className="card"><div className="form">{notice}</div></div>;
+
+  const s = draft ?? saved ?? status.settings;
+  const update = (patch: Partial<SettingsDraft>) => {
+    setDraft({ ...s, ...patch });
+    setMsg("");
+  };
   const save = async () => {
+    if (busy || !settings || !dirty) return;
+    setBusy(true);
+    setMsg("正在保存…");
     try {
-      await aiApi.saveSettings(s);
+      await aiApi.saveSettings(settings);
+      setSaved(settings);
+      setDraft(null);
       setMsg("已保存");
-      load();
     } catch (e) {
       setMsg(String((e as Error).message));
+    } finally {
+      setBusy(false);
     }
   };
-  const grok = status.engines.find((e) => e.name === "grok");
+  const limit = (key: Limit, label: string, unit: string) => (
+    <label className="frm inline">
+      <span>{label}</span>
+      <span className="with-unit">
+        <input type="number" min={1} step={1} value={s[key]} aria-invalid={!positiveInteger(s[key])}
+          onChange={e => update({ [key]: e.target.value })} />
+        <i>{unit}</i>
+      </span>
+    </label>
+  );
+  const engines = status.engines ?? [];
+  const grok = engines.find(e => e.name === "grok");
+  const automatic = manualOnly.includes(s.engine) ? "codex" : s.engine;
+  const autoAvailable = diagnosisEngines(status).some(e => e.name === automatic && e.available);
   return (
     <div className="card">
-      <div className="card-head"><strong>AI 诊断设置</strong><span>调用本机已登录 CLI，无需 API Key</span></div>
-      <div className="form">
+      <div className="card-head"><strong>AI 诊断设置</strong><span>运行时使用本机已登录的命令行工具</span></div>
+      <fieldset className="form" disabled={busy}>
         <div className="engines">
-          {status.engines.map((e) => (
-            <div key={e.name} className={`engine-row ${e.available ? "" : "off"}`}>
+          {engines.map(e => (
+            <div key={e.name} className={e.available ? "engine-row" : "engine-row off"}>
               <b>{e.available ? "✓" : "✕"} {e.label}</b>
               <span className="small muted">{e.detail}</span>
             </div>
           ))}
+          {!autoAvailable && <p className="small muted">
+            {engines.length ? "自动诊断引擎不可用，请检查安装情况或切换默认引擎。" : noEngineList}
+            {" "}<button className="link" onClick={retry}>重新检查</button>
+          </p>}
         </div>
         <label className="frm inline"><span>默认引擎</span>
-          <select value={s.engine} onChange={(e) => setS({ ...s, engine: e.target.value as EngineName })}>
-            {status.engines.map((e) => <option key={e.name} value={e.name}>{e.label}{manualOnly.includes(e.name) ? "（仅手动；自动任务改用 Codex）" : ""}</option>)}
-          </select></label>
-        <label className="frm"><span>模型（可选）</span><input value={s.model} placeholder="留空用该命令行的默认模型" onChange={(e) => setS({ ...s, model: e.target.value.trim() })} /></label>
+          <EnginePicker status={status} value={s.engine} onChange={engine => update({ engine })} settings />
+        </label>
+        <label className="frm"><span>模型（可选）</span><input value={s.model} placeholder="留空使用默认模型" onChange={e => update({ model: e.target.value })} /></label>
         <label className="frm inline"><span>定期诊断观察列表</span>
-          <select value={s.enabled ? "on" : "off"} onChange={(e) => setS({ ...s, enabled: e.target.value === "on" })}>
-            <option value="on">开</option><option value="off">关</option>
+          <select value={s.enabled ? "on" : "off"} onChange={e => update({ enabled: e.target.value === "on" })}>
+            <option value="on" disabled={!autoAvailable}>开</option><option value="off">关</option>
           </select></label>
-        <label className="frm inline"><span>每隔</span>
-          <span className="with-unit"><input type="number" min={1} value={s.intervalDays} onChange={(e) => setS({ ...s, intervalDays: Number(e.target.value) })} /><i>天</i></span></label>
+        {limit("intervalDays", "每隔", "天")}
         <label className="frm inline"><span>提醒触发后诊断</span>
-          <select value={s.onAlert ? "on" : "off"} onChange={(e) => setS({ ...s, onAlert: e.target.value === "on" })}>
-            <option value="on">开（触发提醒即诊断）</option><option value="off">关</option>
+          <select value={s.onAlert ? "on" : "off"} onChange={e => update({ onAlert: e.target.value === "on" })}>
+            <option value="on" disabled={!autoAvailable}>开（触发提醒即诊断）</option><option value="off">关</option>
           </select></label>
         <label className="frm inline"><span>自动汇总</span>
-          <select value={s.autoRollup ? "on" : "off"} onChange={(e) => setS({ ...s, autoRollup: e.target.value === "on" })}>
-            <option value="off">关（手动汇总）</option><option value="on">开（新诊断后自动刷新）</option>
+          <select value={s.autoRollup ? "on" : "off"} onChange={e => update({ autoRollup: e.target.value === "on" })}>
+            <option value="off">关（手动汇总）</option><option value="on" disabled={!autoAvailable}>开（新诊断后自动刷新）</option>
           </select></label>
         <label className="frm inline"><span>X 舆情（Grok）</span>
-          <select value={s.xpulseEnabled ? "on" : "off"} onChange={(e) => setS({ ...s, xpulseEnabled: e.target.value === "on" })} disabled={!grok?.available && !s.xpulseEnabled}>
+          <select value={s.xpulseEnabled ? "on" : "off"} onChange={e => update({ xpulseEnabled: e.target.value === "on" })} disabled={!grok?.available && !s.xpulseEnabled}>
             <option value="off">关</option><option value="on">开（定期诊断前先搜 X）</option>
           </select></label>
-        <label className="frm inline"><span>每天自动运行上限</span>
-          <span className="with-unit"><input type="number" min={1} value={s.maxPerDay} onChange={(e) => setS({ ...s, maxPerDay: Number(e.target.value) })} /><i>次</i></span></label>
-        <label className="frm inline"><span>单次超时</span>
-          <span className="with-unit"><input type="number" min={1} value={s.timeoutMinutes} onChange={(e) => setS({ ...s, timeoutMinutes: Number(e.target.value) })} /><i>分钟</i></span></label>
+        {limit("maxPerDay", "每天自动运行上限", "次")}
+        {limit("timeoutMinutes", "单次超时", "分钟")}
         <p className="small muted">
-          Claude 仅手动触发，不跑批量与定时任务；常规诊断在空目录只读运行，仅 Grok 搜 X 联网。
-          今日已跑 {status.today} 次{status.queue ? `，排队 ${status.queue} 项` : ""}。
+          Claude 仅支持手动运行。选为默认引擎时，自动任务使用 Codex。Grok 用于 X 舆情。
+          今日已运行 {status.today} 次{status.queue ? "，排队 " + status.queue + " 项" : ""}。
         </p>
+        {draft && !settings && <p className="small error" role="alert">诊断间隔、每天自动运行上限和单次超时都要填写正整数。</p>}
         <div className="row-links">
-          <button className="btn primary" onClick={save}>保存</button>
-          {msg && <span className="small muted">{msg}</span>}
+          <button className="btn primary" disabled={busy || !settings || !dirty} onClick={save}>保存 AI 设置</button>
+          {dirty && <button className="btn" onClick={() => { setDraft(null); setMsg(""); }}>撤销修改</button>}
+          {msg && <span className="small muted" role="status">{msg}</span>}
         </div>
-      </div>
+      </fieldset>
     </div>
   );
 }
@@ -536,126 +599,101 @@ export function AIChip({ ai }: { ai?: AIBrief }) {
   );
 }
 
-const stepLabel = { waiting: "排队", xpulse: "搜 X", diagnosis: "诊断中", rollup: "汇总中", done: "完成" } as const;
+const stepLabel = { waiting: "排队", xpulse: "搜 X", diagnosis: "诊断中", rollup: "汇总中", done: "完成", cancelled: "已停止" } as const;
 
-// Batch control + progress on the list page.
-export function AIBatchBar({ onProgress }: { onProgress: () => void }) {
-  const [status, setStatus] = useState<AIStatus | null>(null);
-  const [open, setOpen] = useState(false);
-  const [msg, setMsg] = useState("");
-  const [engines, setEngines] = useState<EngineName[]>(["codex", "agy"]);
-  const [top, setTop] = useState(10);
-  const [xpulse, setXpulse] = useState(true);
-  const refresh = useCallback(() => aiApi.status(true).then(setStatus).catch(() => {}), []);
-  useEffect(() => {
-    refresh();
-  }, [refresh]);
-  const b = status?.batch;
-  const running = !!b && !b.finished;
-  const doneCount = b?.companies.filter((c) => c.step === "done").length ?? 0;
-  useEffect(() => {
-    if (!running) return;
-    const t = setInterval(refresh, 10000);
-    return () => clearInterval(t);
-  }, [running, refresh]);
-  useEffect(() => {
-    if (b) onProgress(); // a company finished: reload the list so its AI chip appears
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doneCount, b?.finished]);
+type BatchInput = { top: string; engines: EngineName[]; xpulse: boolean };
 
-  const start = async () => {
-    setMsg("");
-    try {
-      await aiApi.batch({ top, engines, xpulse, rollup: engines.length > 1 });
-      setOpen(false);
-      refresh();
-    } catch (e) {
-      setMsg(String((e as Error).message));
-    }
-  };
-  const avail = (status?.engines ?? []).filter((e) => e.available && e.name !== "grok" && !manualOnly.includes(e.name));
+export function batchPlan(status: AIStatus | null, input: BatchInput) {
+  const available = diagnosisEngines(status).filter(e => e.available && !manualOnly.includes(e.name));
+  const grok = status?.engines?.some(e => e.name === "grok" && e.available) ?? false;
+  // The submitted list must be identical to the visible, selected checkboxes.
+  const engines = available.filter(e => input.engines.includes(e.name)).map(e => e.name);
+  const top = Number(input.top);
+  const validTop = positiveInteger(input.top) && top <= 50;
+  const request = validTop && engines.length > 0
+    ? { top, engines, xpulse: grok && input.xpulse, rollup: engines.length > 1 }
+    : null;
+  return { available, grok, validTop, request };
+}
+
+function BatchForm({ input, update, submit, busy }: {
+  input: BatchInput;
+  update: (patch: Partial<BatchInput>) => void;
+  submit: (request: NonNullable<ReturnType<typeof batchPlan>["request"]>) => void;
+  busy: boolean;
+}) {
+  const { status, notice, retry } = useEngineStatus(true);
+  const { available, grok, validTop, request } = batchPlan(status, input);
   return (
-    <div className="aibatch">
-      <div className="aibatch-head">
-        <b>批量诊断</b>
-        {b ? (
-          <span className="small muted">
-            {running ? "进行中" : `完成于 ${new Date(b.finished!).toLocaleString()}`} · {doneCount}/{b.companies.length} 家 ·
-            {" "}{b.engines.map((e) => engineShort[e]).join(" / ")}{b.xpulse ? " + Grok 舆情" : ""}{b.rollup ? " + 汇总" : ""}
-          </span>
-        ) : (
-          <span className="small muted">对高分候选批量跑多模型诊断</span>
-        )}
-        {!running && <button className="btn" onClick={() => setOpen(!open)}>{open ? "收起" : b ? "新建批次" : "开始"}</button>}
+    <div className="pop-form">
+      <label className="frm inline"><span>按评分前</span>
+        <span className="with-unit">
+          <input type="number" min={1} max={50} step={1} value={input.top} aria-invalid={!validTop} disabled={busy}
+            onChange={e => update({ top: e.target.value })} />
+          <i>家候选</i>
+        </span>
+      </label>
+      {!validTop && <span className="small error" role="alert">请输入 1 到 50 之间的整数。</span>}
+      <div className="checks">
+        {notice}
+        {status && !available.length && <span className="small muted" role="status">
+          {status.engines?.length ? "未找到可批量诊断的引擎，请检查 Codex 或 Gemini 命令。" : noEngineList} <button className="link" onClick={retry}>重新检查</button>
+        </span>}
+        {available.map(e => (
+          <label key={e.name} className="small check">
+            <input type="checkbox" disabled={busy} checked={input.engines.includes(e.name)}
+              onChange={ev => update({ engines: ev.target.checked ? [...input.engines, e.name] : input.engines.filter(x => x !== e.name) })} />
+            {engineShort[e.name]}
+          </label>
+        ))}
+        {available.length > 0 && grok && <label className="small check">
+          <input type="checkbox" disabled={busy} checked={input.xpulse} onChange={e => update({ xpulse: e.target.checked })} />
+          先用 Grok 搜 X（每家约 5 分钟）
+        </label>}
       </div>
-      {running && b && (
-        <div className="aibatch-steps">
-          {b.companies.map((c) => (
-            <span key={c.cik} className={`bstep ${c.step}`} title={c.errors?.join("\n")}>
-              {c.ticker} · {stepLabel[c.step]}{c.errors?.length ? " [异常]" : ""}
-            </span>
-          ))}
-        </div>
-      )}
-      {!running && b && b.companies.some((c) => c.errors?.length) && (
-        <p className="small error">部分失败：{b.companies.filter((c) => c.errors?.length).map((c) => `${c.ticker}（${c.errors!.join("；").slice(0, 120)}）`).join("，")}</p>
-      )}
-      {open && !running && (
-        <div className="aibatch-form">
-          <label className="frm inline"><span>候选前</span>
-            <span className="with-unit"><input type="number" min={1} max={50} value={top} onChange={(e) => setTop(Number(e.target.value))} /><i>家（按评分）</i></span></label>
-          <span className="small">模型：</span>
-          {avail.map((e) => (
-            <label key={e.name} className="small check">
-              <input type="checkbox" checked={engines.includes(e.name)} onChange={(ev) => setEngines(ev.target.checked ? [...engines, e.name] : engines.filter((x) => x !== e.name))} />
-              {engineShort[e.name]}
-            </label>
-          ))}
-          <label className="small check"><input type="checkbox" checked={xpulse} onChange={(e) => setXpulse(e.target.checked)} />先用 Grok 搜 X 舆情（每家约 5 分钟）</label>
-          <button className="btn primary" disabled={!engines.length} onClick={start}>开始</button>
-          {msg && <span className="small error">{msg}</span>}
-          <span className="small muted">多模型自动汇总；Claude 仅手动，不跑批量；批量不计入每日上限。</span>
-        </div>
-      )}
+      {available.length > 0 && validTop && !request && <span className="small muted">请至少选择一个诊断引擎。</span>}
+      <div className="row-links">
+        <button className="btn primary" disabled={busy || !request} onClick={() => request && submit(request)}>{busy ? "正在提交…" : "开始"}</button>
+      </div>
+      <span className="small muted">选择多个模型时自动汇总。Claude 仅支持在详情页手动运行。</span>
     </div>
   );
 }
 
 // Top-bar capsule for AI batches: progress at a glance, details and a new batch in a popover.
-export function AIBatchCapsule({ status, onRefresh }: { status: AIStatus | null; onRefresh: () => void }) {
+export function AIBatchCapsule({ status, onRefresh }: { status: AIStatus | null; onRefresh: () => Promise<boolean> }) {
   const [open, setOpen] = useState(false);
   const [msg, setMsg] = useState("");
-  const [engines, setEngines] = useState<EngineName[]>(["codex", "agy"]);
-  const [top, setTop] = useState(10);
-  const [xpulse, setXpulse] = useState(true);
-  const [probe, setProbe] = useState<AIStatus | null>(null); // with engine availability, fetched when opened
-  useEffect(() => {
-    if (open && !probe) aiApi.status(true).then(setProbe).catch(() => {});
-  }, [open, probe]);
+  const [busy, setBusy] = useState(false);
+  const [input, setInput] = useState<BatchInput>({ top: "10", engines: ["codex", "agy"], xpulse: false });
   useEffect(() => {
     if (!open) return;
+    void onRefresh();
     const k = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
     addEventListener("keydown", k);
     return () => removeEventListener("keydown", k);
-  }, [open]);
+  }, [open, onRefresh]);
   const b = status?.batch;
   const running = !!b && !b.finished;
   const done = b?.companies.filter((c) => c.step === "done").length ?? 0;
   const queue = status?.queue ?? 0;
   const label = running ? `批量诊断 ${done} / ${b!.companies.length}` : queue ? `诊断队列 ${queue}` : "批量诊断";
-  const avail = (probe?.engines ?? []).filter((e) => e.available && e.name !== "grok" && !manualOnly.includes(e.name));
-  const start = async () => {
+  const perform = async (action: () => Promise<unknown>) => {
+    if (busy) return;
+    setBusy(true);
     setMsg("");
     try {
-      await aiApi.batch({ top, engines, xpulse, rollup: engines.length > 1 });
-      onRefresh();
+      await action();
+      if (!await onRefresh()) setMsg("操作已提交，暂无法刷新队列。请重新打开面板查看进度。");
     } catch (e) {
       setMsg(String((e as Error).message));
+    } finally {
+      setBusy(false);
     }
   };
   return (
     <div className="aicap-wrap">
-      <button className={`aicap ${running || queue ? "on" : ""}`} onClick={() => setOpen(!open)} aria-expanded={open}>
+      <button className={`aicap ${running || queue ? "on" : ""}`} onClick={() => { setMsg(""); setOpen(!open); }} aria-expanded={open} aria-haspopup="dialog">
         {(running || queue > 0) && <i className="pulse" />}
         {label}
       </button>
@@ -664,8 +702,16 @@ export function AIBatchCapsule({ status, onRefresh }: { status: AIStatus | null;
           <div className="pop-mask" onClick={() => setOpen(false)} />
           <div className="aicap-pop" role="dialog" aria-label="批量诊断">
             <div className="pop-head">
-              <b>批量诊断</b>
-              {b && <span className="small muted">{running ? "进行中" : `完成于 ${new Date(b.finished!).toLocaleString()}`} · {b.engines.map((e) => engineShort[e]).join(" / ")}{b.xpulse ? " + Grok 舆情" : ""}{b.rollup ? " + 汇总" : ""}</span>}
+              <div className="actions-inline">
+                <b style={{ marginRight: "auto" }}>批量诊断</b>
+                <button className="link" onClick={() => setOpen(false)}>关闭</button>
+              </div>
+              {b && <span className="small muted">{running ? (b.status === "cancelling" ? "正在收尾当前任务…" : "进行中") : `${b.status === "cancelled" ? "已停止于" : "完成于"} ${new Date(b.finished!).toLocaleString()}`} · {(b.engines ?? []).map((e) => engineShort[e]).join(" / ")}{b.xpulse ? " + Grok 舆情" : ""}{b.rollup ? " + 汇总" : ""}</span>}
+              {running && (
+                <button className="btn small danger" disabled={busy || b?.status === "cancelling"} onClick={() => perform(aiApi.cancelBatch)}>
+                  {b?.status === "cancelling" ? "正在停止…" : "停止排队"}
+                </button>
+              )}
             </div>
             {b && (
               <div className="pop-steps">
@@ -681,26 +727,10 @@ export function AIBatchCapsule({ status, onRefresh }: { status: AIStatus | null;
             {Object.entries(status?.active ?? {}).filter(([, j]) => j).length > 0 && (
               <p className="small muted">正在运行：{Object.entries(status!.active).filter(([, j]) => j).map(([, j]) => `${engineShort[j!.engine]} · ${j!.ticker}`).join("，")}</p>
             )}
-            {!running && (
-              <div className="pop-form">
-                <label className="frm inline"><span>按评分前</span>
-                  <span className="with-unit"><input type="number" min={1} max={50} value={top} onChange={(e) => setTop(Number(e.target.value))} /><i>家候选</i></span></label>
-                <div className="checks">
-                  {probe ? avail.map((e) => (
-                    <label key={e.name} className="small check">
-                      <input type="checkbox" checked={engines.includes(e.name)} onChange={(ev) => setEngines(ev.target.checked ? [...engines, e.name] : engines.filter((x) => x !== e.name))} />
-                      {engineShort[e.name]}
-                    </label>
-                  )) : <span className="small muted">检查本机 AI 命令…</span>}
-                  <label className="small check"><input type="checkbox" checked={xpulse} onChange={(e) => setXpulse(e.target.checked)} />先用 Grok 搜 X（每家约 5 分钟）</label>
-                </div>
-                <div className="row-links">
-                  <button className="btn primary" disabled={!engines.length} onClick={start}>开始</button>
-                  {msg && <span className="small error">{msg}</span>}
-                </div>
-                <p className="small muted">多模型自动汇总；Claude 仅详情页手动使用。</p>
-              </div>
-            )}
+            {!running && <BatchForm input={input} busy={busy}
+              update={patch => { setInput({ ...input, ...patch }); setMsg(""); }}
+              submit={request => perform(() => aiApi.batch(request))} />}
+            {msg && <span className="small error" role="alert">{msg}</span>}
           </div>
         </>
       )}
@@ -712,7 +742,10 @@ export function AIBatchCapsule({ status, onRefresh }: { status: AIStatus | null;
 export function useAIStatus() {
   const [status, setStatus] = useState<AIStatus | null>(null);
   const refresh = useCallback(() => {
-    fetch("/api/ai/status?light=1").then((r) => (r.ok ? r.json() : null)).then((s) => s && setStatus(s)).catch(() => {});
+    return fetch("/api/ai/status?light=1").then(r => r.ok ? r.json() : null).then(s => {
+      if (s) setStatus(s);
+      return !!s;
+    }).catch(() => false);
   }, []);
   const busy = !!status && ((status.batch && !status.batch.finished) || status.queue > 0);
   useEffect(() => {

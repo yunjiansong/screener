@@ -15,6 +15,7 @@ export const smaLabel = (unit: SmaUnit, n: number) => `SMA${n}${unitName[unit]}`
 // Two decimals throughout: price and average are compared side by side, so rounding to whole
 // dollars could hide (or invent) the gap between them.
 const priceFmt = (currency: string) => (n: number) => (currency === "USD" || !currency ? `$${n.toFixed(2)}` : `${n.toFixed(2)} ${currency}`);
+const deviationText = (v: number) => v === 0 ? "与均线持平" : `${v > 0 ? "高于" : "低于"}均线 ${fmtDev(v)}`;
 
 // Chart rows for the last `bars` points; the SMA is null wherever history is shorter than the period.
 export function smaChartData(s: SmaSeries, period: number, bars: number) {
@@ -26,10 +27,10 @@ function CompareRow({ c, unit, fmt, on, onPick }: { c: SmaCompare; unit: SmaUnit
   const short = c.sma == null;
   return (
     <tr className={on ? "on" : ""} onClick={onPick}>
-      <td>{smaLabel(unit, c.period)}</td>
+      <td><button type="button" className="link" aria-pressed={on}>{smaLabel(unit, c.period)}</button></td>
       <td className="num">{c.close != null ? fmt(c.close) : "—"}</td>
       <td className="num">{short ? <span className="muted">历史不足（{c.have}/{c.period}）</span> : fmt(c.sma!)}</td>
-      <td className="num">{c.deviation != null ? `${c.deviation >= 0 ? "高于" : "低于"}均线 ${fmtDev(c.deviation)}` : "—"}</td>
+      <td className="num">{c.deviation != null ? deviationText(c.deviation) : "—"}</td>
       <td className="muted">{c.date ?? "—"}</td>
     </tr>
   );
@@ -49,28 +50,28 @@ export function SmaView({ data, unit, period, onUnit, onPeriod }: {
         <b>均线比较</b>
         <div className="seg" role="group" aria-label="周期单位">
           {(["day", "week"] as SmaUnit[]).map((u) => (
-            <button key={u} className={u === unit ? "on" : ""} onClick={() => onUnit(u)}>{u === "day" ? "日线" : "周线"}</button>
+            <button key={u} className={u === unit ? "on" : ""} aria-pressed={u === unit} onClick={() => onUnit(u)}>{u === "day" ? "日线" : "周线"}</button>
           ))}
         </div>
         <div className="seg" role="group" aria-label="均线周期">
           {smaPeriods[unit].map((n) => (
-            <button key={n} className={n === period ? "on" : ""} onClick={() => onPeriod(n)}>{n}{unitName[unit]}</button>
+            <button key={n} className={n === period ? "on" : ""} aria-pressed={n === period} onClick={() => onPeriod(n)}>{n}{unitName[unit]}</button>
           ))}
         </div>
       </div>
       {cur && (
         <p className="sma-now">
-          {cur.date ? `${cur.date} 收盘 ${fmt(cur.close!)}` : "无已收盘数据"}
+          {cur.date && cur.close != null ? `${cur.date} 收盘 ${fmt(cur.close)}` : "无已收盘数据"}
           {cur.sma != null
-            ? ` · ${label} ${fmt(cur.sma)} · 收盘价${cur.deviation! >= 0 ? "高于" : "低于"}均线 ${fmtDev(cur.deviation!)}`
+            ? ` · ${label} ${fmt(cur.sma)}${cur.deviation != null ? " · 收盘价" + deviationText(cur.deviation) : ""}`
             : ` · ${label}：历史不足（仅 ${cur.have} 根${unit === "day" ? "交易日" : "完整周"}，需 ${cur.period}）`}
         </p>
       )}
       <LineChart
         title={`收盘价与 ${label}`}
         note={unit === "day" ? "日线 · 近一年交易日" : "周线 · 每周最后交易日收盘"}
-        width={460}
-        height={190}
+        width={920}
+        height={240}
         xTicks="months"
         dayTooltip
         data={rows}
@@ -101,6 +102,7 @@ export function SmaView({ data, unit, period, onUnit, onPeriod }: {
 export function SmaPanel({ ticker }: { ticker: string }) {
   const [data, setData] = useState<SmaData | null>(null);
   const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
   const [unit, setUnit] = useState<SmaUnit>("day");
   const [period, setPeriod] = useState(200);
   useEffect(() => {
@@ -111,12 +113,12 @@ export function SmaPanel({ ticker }: { ticker: string }) {
       .then((d) => alive && setData(d))
       .catch((e) => alive && setError(String(e instanceof Error ? e.message : e)));
     return () => void (alive = false);
-  }, [ticker]);
+  }, [ticker, attempt]);
   const pickUnit = (u: SmaUnit) => {
     setUnit(u);
     if (!smaPeriods[u].includes(period)) setPeriod(u === "day" ? 200 : 40);
   };
-  if (error) return <div className="sma"><b>均线比较</b><p className="muted">日线行情加载失败：{error}</p></div>;
+  if (error) return <div className="sma"><b>均线比较</b><p className="muted" role="status">日线行情加载失败：{error} <button className="link" onClick={() => setAttempt(n => n + 1)}>重试</button></p></div>;
   if (!data) return <div className="sma"><b>均线比较</b><p className="muted">正在加载日线行情…</p></div>;
   return <SmaView data={data} unit={unit} period={period} onUnit={pickUnit} onPeriod={setPeriod} />;
 }

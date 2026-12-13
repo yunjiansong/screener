@@ -3,6 +3,8 @@ import { LineChart } from "./LineChart";
 
 
 const toneFor = (label: string) => (label === "高" ? "good" : label === "低" ? "bad" : "");
+const movementShares = (h: Holdings) => h.held.shares + h.increased.shares + h.decreased.shares;
+const hasStabilityData = (h: Holdings) => movementShares(h) > 0 && h.holders > 0;
 
 /** One-line fold summary for 机构持股. */
 export function holdingsLine(p: Profile | null) {
@@ -12,6 +14,7 @@ export function holdingsLine(p: Profile | null) {
     const err = (p.errors ?? []).find((e) => e.startsWith("机构持股"));
     return { summary: err ? "暂无机构持股数据" : "没有取到机构持股", tag: "", tone: "" };
   }
+  if (!hasStabilityData(h)) return { summary: `持股 ${pct(h.ownership, 1)} · 变动明细不足`, tag: "", tone: "" };
   const st = h.stability;
   return {
     summary: `持股 ${pct(h.ownership, 1)} · ${h.holders.toLocaleString("en-US")} 家 · 稳定性${st.label}（${st.score.toFixed(0)}）`,
@@ -37,8 +40,8 @@ function Gauge({ value, label }: { value: number; label: string }) {
 }
 
 function StackBar({ h }: { h: Holdings }) {
-  const total = h.sharesHeld || h.held.shares + h.increased.shares + h.decreased.shares;
-  if (total <= 0) return null;
+  const total = movementShares(h);
+  if (total <= 0) return <p className="small muted">暂无增持、减持与持仓不变的明细。</p>;
   const parts = [
     { key: "inc", label: "增持", cls: "inc", shares: h.increased.shares, holders: h.increased.holders },
     { key: "held", label: "未变", cls: "held", shares: h.held.shares, holders: h.held.holders },
@@ -46,7 +49,7 @@ function StackBar({ h }: { h: Holdings }) {
   ].filter((p) => p.shares > 0);
   return (
     <div className="hold-stack">
-      <div className="hold-stack-bar" role="img" aria-label="本季相对上季的机构持股变动构成">
+      <div className="hold-stack-bar" role="img" aria-label="本季相对上季的已披露机构持股变动构成">
         {parts.map((p) => (
           <div key={p.key} className={`seg ${p.cls}`} style={{ flexGrow: p.shares, flexBasis: 0 }} title={`${p.label}：${pct(p.shares / total, 1)} · ${p.holders.toLocaleString("en-US")} 家`}>
             {p.shares / total >= 0.12 ? <span>{p.label} {pct(p.shares / total, 0)}</span> : null}
@@ -87,32 +90,41 @@ function ScoreRing({ score, label }: { score: number; label: string }) {
   );
 }
 
+function fmtChangePct(ch: number) {
+  const v = ch * 100;
+  const abs = Math.abs(v);
+  const num = abs >= 1000 ? abs.toLocaleString("en-US", { maximumFractionDigits: 1 }) : abs.toFixed(1);
+  return `${v > 0 ? "+" : v < 0 ? "−" : ""}${num}%`;
+}
+
 function TopBars({ top, total }: { top: Holder[]; total: number }) {
-  const rows = top.slice(0, 20);
-  const max = Math.max(...rows.map((t) => t.shareOf || (total > 0 ? t.shares / total : 0)), 0.01);
+  const rows = top.slice(0, 20).map(t => ({ ...t, share: t.shareOf ?? (total > 0 ? t.shares / total : null) }));
+  const max = Math.max(...rows.map(t => t.share ?? 0), 0);
   return (
     <div className="hold-tops">
+      <div className="small muted hold-tops-note">{max > 0
+        ? `进度条按前 20 大中最高占比（${pct(max, 1)}）归一化显示`
+        : "缺少有效占比，按披露股数展示。"}</div>
       {rows.map((t) => {
-        const share = t.shareOf || (total > 0 ? t.shares / total : 0);
+        const share = t.share;
         const ch = t.changePct;
         return (
           <div key={t.name} className="hold-top">
             <div className="hold-top-meta">
               <b title={t.name}>{t.name}</b>
               <span>
-                {pct(share, 1)}
+                {share == null || max === 0 ? `${t.shares.toLocaleString("en-US")} 股` : pct(share, 1)}
                 {ch != null && (
                   <em className={ch > 0.001 ? "pos" : ch < -0.001 ? "neg" : ""}>
                     {" "}
-                    {ch > 0 ? "+" : ""}
-                    {pct(ch, 1)}
+                    {fmtChangePct(ch)}
                   </em>
                 )}
               </span>
             </div>
-            <div className="hold-top-track">
+            {share != null && max > 0 && <div className="hold-top-track">
               <div style={{ width: `${(share / max) * 100}%` }} />
-            </div>
+            </div>}
           </div>
         );
       })}
@@ -146,6 +158,7 @@ export function HoldingsCard({ profile, error }: { profile: Profile | null; erro
     );
   }
   const st = h.stability;
+  const showStability = hasStabilityData(h);
   const hist = (h.history ?? []).filter((p) => p.ownership != null);
   const lead =
     st.label === "高"
@@ -183,33 +196,30 @@ export function HoldingsCard({ profile, error }: { profile: Profile | null; erro
         <div className="kpi">
           <span>持仓机构家数</span>
           <b>{h.holders.toLocaleString("en-US")} 家</b>
-          <small className={st.netHolders > 0 ? "pos" : st.netHolders < 0 ? "neg" : ""}>
-            本季净增减 {st.netHolders > 0 ? "+" : ""}
-            {st.netHolders} 家
-          </small>
-          <div className="hold-flow">
+          {showStability && <small>本季新进 {h.new.holders} 家 · 清仓 {h.soldOut.holders} 家</small>}
+          {showStability && <div className="hold-flow">
             <span className="inc">增持 {h.increased.holders}</span>
             <span className="held">锁仓 {h.held.holders}</span>
             <span className="dec">减持 {h.decreased.holders}</span>
-          </div>
+          </div>}
         </div>
         <div className="kpi hold-stab">
           <span>筹码锁定度</span>
-          <div className="hold-stab-row">
+          {showStability ? <div className="hold-stab-row">
             <ScoreRing score={st.score} label={st.label} />
             <div>
               <b className={toneFor(st.label)}>底仓锁定 {pct(st.stickyShare, 0)}</b>
               <small>本季未动仓位占机构总持股比例</small>
               <small>新进与清仓机构占 {pct(st.churn, 1)}</small>
             </div>
-          </div>
+          </div> : <small>持仓变动明细不足，暂不评估锁定度。</small>}
         </div>
       </div>
 
-      <p className="hold-lead">{lead}</p>
+      {showStability && <p className="hold-lead">{lead}</p>}
 
       <div className="hold-section">
-        <div className="hold-cap">本季持股变动</div>
+        <div className="hold-cap">本季持股变动（占已披露变动明细）</div>
         <StackBar h={h} />
       </div>
 
@@ -240,7 +250,7 @@ export function HoldingsCard({ profile, error }: { profile: Profile | null; erro
       {(h.top?.length ?? 0) > 0 && (
         <details className="hold-more">
           <summary>前 20 大机构持仓（占机构持股）</summary>
-          <TopBars top={h.top ?? []} total={h.sharesHeld ?? 0} />
+          <TopBars top={h.top ?? []} total={h.sharesHeld || movementShares(h)} />
         </details>
       )}
 

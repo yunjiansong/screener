@@ -187,10 +187,26 @@ func latestAnnual(ctx context.Context, sec *fetch.Client, cik int) (*filing, err
 	for i, form := range r.Form {
 		switch form {
 		case "10-K", "20-F", "40-F", "10-KT":
+			if i >= min(len(r.Accession), len(r.Primary), len(r.FilingDate), len(r.ReportDate)) {
+				return nil, fmt.Errorf("SEC 年报索引不完整")
+			}
 			return &filing{cik, form, r.Accession[i], r.Primary[i], r.FilingDate[i], r.ReportDate[i]}, nil
 		}
 	}
 	return nil, fmt.Errorf("近期没有 10-K / 20-F / 40-F")
+}
+
+// Annual20F uses the same accession-keyed primary document as the company
+// profile. A newer index must never mix a new filing into an older snapshot.
+func Annual20F(ctx context.Context, client *fetch.Client, cik int, accession, end string) ([]byte, error) {
+	f, err := latestAnnual(ctx, client, cik)
+	if err != nil {
+		return nil, err
+	}
+	if f.Form != "20-F" || f.Accession != accession || f.ReportAt != end || f.Primary == "" || strings.ContainsAny(f.Primary, "/\\") {
+		return nil, fmt.Errorf("SEC 20-F 与当前财年不匹配")
+	}
+	return client.Get(ctx, f.dir()+f.Primary, "profile/doc-"+accession+".htm", 90*24*time.Hour)
 }
 
 // ---------- translation ----------

@@ -17,6 +17,9 @@ import {
   aiApi,
   api,
   engineOrder,
+  isCoreCheck,
+  netCashFloor,
+  estimatedCapNote,
   engineShort,
   pct,
   money,
@@ -66,6 +69,13 @@ export function aiPicture(ai: AI): AIPicture {
   return { latest, rollup, pulse, stance, agree: latest.filter((d) => d.result.stance === stance).length };
 }
 
+// A rollup has priority while current. Otherwise pair the visible stance with a
+// supporting summary, including when engine order differs from diagnosis order.
+export function diagnosisSummary(pic: AIPicture) {
+  return pic.rollup ?? pic.latest.filter(d => d.result.stance === pic.stance)
+    .sort((a, b) => b.at.localeCompare(a.at))[0] ?? pic.latest[0];
+}
+
 // ---------- KPI strip ----------
 
 const Est = ({ on }: { on: boolean }) => (on ? <em className="est" title="依赖估算的资本开支（未在 XBRL 中单列）">估</em> : null);
@@ -96,8 +106,13 @@ function PriceRefresh({ ticker, onRefreshed }: { ticker: string; onRefreshed: ()
   );
 }
 
-export function Kpis({ e, sc, onRefreshed }: { e: Evaluation; sc: Scenarios | null; onRefreshed?: () => Promise<unknown> }) {
+export function Kpis({ e, sc, onRefreshed, gate }: { gate?: string; e: Evaluation; sc: Scenarios | null; onRefreshed?: () => Promise<unknown> }) {
   const v = e.valuation!;
+  // Quote uses the last settled daily session. The valuation is a separate snapshot,
+  // so substituting that close would silently mix incompatible ratios and prices.
+  const reference = Number.isFinite(v.price) && v.price > 0 ? v.price.toFixed(2) : null;
+  const close = e.quote?.date && Number.isFinite(e.quote.price) && e.quote.price > 0 ? e.quote : null;
+  const differs = close && reference && close.price.toFixed(2) !== reference;
   const dcf = e.analysis?.reverseDcf;
   const last = e.ttm?.at(-1) ?? e.years.at(-1);
   const est = sc?.imputed ?? false;
@@ -106,15 +121,18 @@ export function Kpis({ e, sc, onRefreshed }: { e: Evaluation; sc: Scenarios | nu
   const local = (x?: number) => money(x, e.currency, e.fx);
   const fxTip = e.fx && e.currency !== "CNY" && e.currency !== "RMB" ? `原币 ${e.currency}，按 1 USD = ${e.fx.toFixed(2)} ${e.currency}（筛选时的最新汇率）换算` : "";
   const hasBalance = last?.cash != null && last?.debt != null;
-  const netCash = (last?.cash ?? 0) - (last?.debt ?? 0);
-  const dcfHuman = dcf
+  const netCash = hasBalance ? last.cash! - last.debt! : null;
+  const dcfHuman = dcf?.impliedGrowth != null
     ? dcf.impliedGrowth < -0.005
-      ? `现价隐含未来 ${dcf.years} 年现金流年均下降 ${pct(-dcf.impliedGrowth, 1)}`
+      ? `参考价隐含未来 ${dcf.years} 年现金流年均下降 ${pct(-dcf.impliedGrowth, 1)}`
       : dcf.impliedGrowth <= 0.005
-        ? "现价隐含未来零增长预期"
-        : `现价隐含未来 ${dcf.years} 年现金流年均增长 ${pct(dcf.impliedGrowth, 1)}`
+        ? "参考价隐含未来零增长预期"
+        : `参考价隐含未来 ${dcf.years} 年现金流年均增长 ${pct(dcf.impliedGrowth, 1)}`
     : "";
-  const balanceHuman = !hasBalance
+  const floor = netCashFloor(e);
+  const balanceHuman = floor != null
+    ? `净现金至少 ${local(floor)}（现金及短投减总负债）`
+    : netCash == null
     ? `现金及短投 ${local(last?.cash)} · 有息负债 ${local(last?.debt)}`
     : last!.debt === 0 && (last!.cash ?? 0) > 0
       ? `净现金充裕（现金 ${local(last!.cash)} · 无有息负债）`
@@ -124,49 +142,54 @@ export function Kpis({ e, sc, onRefreshed }: { e: Evaluation; sc: Scenarios | nu
   return (
     <div className="card kpis">
       <div className="kpi">
-        <span>现价与历史回撤{onRefreshed && <PriceRefresh ticker={e.ticker} onRefreshed={onRefreshed} />}</span>
+        <span>{!!last?.overrides?.length && <small>含 6-K 人工核验 · </small>}估值参考价与回撤{onRefreshed && <PriceRefresh ticker={e.ticker} onRefreshed={onRefreshed} />}</span>
         <b>
-          ${v.price.toFixed(2)}{" "}
-          <em className="dd">{v.drawdown < -0.005 ? `距高点 ${pct(v.drawdown)}` : "近 5 年高位"}</em>
+          {reference ? `$${reference}` : "—"}{" "}
+          {reference && v.high5y > 0 && Number.isFinite(v.drawdown) && <em className="dd">{v.drawdown < -0.005 ? `距高点 ${pct(v.drawdown)}` : "近 5 年高位"}</em>}
         </b>
-        <small>过去 5 年最高收盘 ${v.high5y.toFixed(2)}</small>
+        {v.high5y > 0 && <small>5 年月线高点 ${v.high5y.toFixed(2)}</small>}
+        {differs && <small>{close.date} 收盘 ${close.price.toFixed(2)}，本栏按估值参考价测算。</small>}
       </div>
       <div className="kpi" title={v.multiple != null ? `P/FCF = 市值 ÷ 常态自由现金流（${times(v.multiple)} 约合按当前常态现金流 ${v.multiple.toFixed(1)} 年回本）` : undefined}>
         <span>估值倍数 · P/FCF <Est on={est} /></span>
         <b>{times(v.multiple)}</b>
         <small>
-          {v.percentile != null ? `历史 ${pct(v.percentile)} 分位（比过去 ${Math.round((1 - v.percentile) * 100)}% 时间便宜）` : "估值历史不足 3 年"}
-          {v.median != null ? ` · 中位 ${v.median.toFixed(0)}x` : ""}
+          {v.percentile != null ? `历史分位 ${pct(v.percentile)} · ${v.historyMonths} 个月` : v.multiple == null ? "常态 FCF 非正或缺失" : `有效历史 ${v.historyMonths} / 36 个月`}
+          {v.median != null ? ` · 中位 ${times(v.median)}` : ""}
           {v.fcfYield != null ? ` · 收益率 ${pct(v.fcfYield, 1)}` : ""}
+          {v.anchorCut && " · 已下修至最新一期"}
+          <br/>股东 P/FCF {times(v.ownerMultiple ?? null)} · 历史中位 {times(v.ownerMedian ?? null)} · 分位 {pct(v.ownerPercentile ?? null)}
         </small>
       </div>
       <div className="kpi hl">
         <span>隐含增速 · 反向 DCF <Est on={est} /></span>
-        <b className={dcf && dcf.impliedGrowth < 0 ? "neg" : ""}>{dcf ? `${g(dcf.impliedGrowth)} / 年` : "—"}</b>
-        <small title={dcf ? `反向 DCF 用企业价值 EV ${money(dcf.evUsd)}（市值 + 有息负债 − 现金）倒推市场计入的增长率（折现率 ${pct(dcf.discount)}，${dcf.years} 年后按 ${pct(dcf.terminal)} 永续增长${dcf.byMarketCap != null ? `；按市值口径反推为 ${g(dcf.byMarketCap)}/年` : ""}）` : ""}>
+        <b className={dcf?.impliedGrowth != null && dcf.impliedGrowth < 0 ? "neg" : ""}>{dcf ? `${g(dcf.impliedGrowth)} / 年` : "—"}</b>
+        <small title={dcf ? `反向 DCF 用企业价值 EV ${money(dcf.evUsd)}（市值 − 折价后可计入净现金）倒推市场计入的增长率（折现率 ${pct(dcf.discount)}，${dcf.years} 年后按 ${pct(dcf.terminal)} 永续增长${dcf.byMarketCap != null ? `；按市值口径反推为 ${g(dcf.byMarketCap)}/年` : ""}）` : ""}>
           {dcf
-            ? `${dcfHuman}${dcf.histFcf != null ? ` · 过去 5 年实际 ${g(dcf.histFcf)}/年` : ` · 企业价值 ${money(dcf.evUsd)}`}`
-            : "常态自由现金流为负，不适用反推"}
+            ? `市值口径 ${g(dcf.byMarketCap)} · 折价 EV 口径 ${g(dcf.impliedGrowth)} · ${dcfHuman}${dcf.histFcf != null ? ` · 过去 5 年实际 ${g(dcf.histFcf)}/年` : ` · 企业价值 ${money(dcf.evUsd)}`}`
+            : v.normFcfUsd <= 0 ? "常态自由现金流非正，不适用反推" : "暂无可用的反向 DCF 测算"}
         </small>
       </div>
+      {gate ? <div className="kpi gate"><span>{gate}</span><small>低谷股东现金流压力价 {usd(v.downsidePrice)}</small></div> : <>
       <div className="kpi hl">
         <span>每股内在价值 · 三情景 <Est on={est} /></span>
         <b>{sc?.bear != null && sc.bull != null ? `${usd(sc.bear)} – ${usd(sc.bull)}` : "—"}</b>
-        <small title={sc ? `悲观：DCF 起始增长 ${pct(sc.bearGrowth, 1)}（取近一年实际收入增速且不高于 0）；基准：DCF 起始增长 ${pct(sc.baseGrowth, 1)} 线性回落至永续（与下方「安全边际」共享参数）；乐观：估值回到 ${times(sc.bullMultiple)} P/FCF` : ""}>
+        <small title={sc ? `悲观：近三财年及可用最新期低谷股东 FCF × ${v.troughMultiple ?? 10}，不另加现金；基准：DCF 起始增长 ${pct(sc.baseGrowth, 1)} 线性回落至永续（与「行情估值」中的安全边际共享参数）；乐观：估值回到 ${times(sc.bullMultiple)} P/FCF` : ""}>
           {sc?.base != null
-            ? `悲观 ${usd(sc.bear)} · 基准 ${usd(sc.base)} · 乐观 ${usd(sc.bull)}（${v.price <= sc.base ? `现价较基准折价 ${pct(1 - v.price / sc.base)}` : `现价高于基准 ${pct(v.price / sc.base - 1)}`}）`
-            : "自由现金流为负，暂不适用"}
+            ? `悲观 ${usd(sc.bear)} · 基准 ${usd(sc.base)} · 乐观 ${usd(sc.bull)}（${sc.base <= 0 ? "基准值非正" : !reference ? "估值参考价缺失" : v.price <= sc.base ? `参考价较基准折价 ${pct(1 - v.price / sc.base)}` : `参考价高于基准 ${pct(v.price / sc.base - 1)}`}）`
+            : "请在估值页核对现金流和估值假设"}
         </small>
       </div>
       <div className="kpi">
         <span>风险收益比 · 凸性 <Est on={est} /></span>
-        <b className="updown"><span className="up">{v.upside != null && v.upside >= 0 ? `+${pct(v.upside)}` : pct(v.upside)}</span> / <span className="down">{pct(v.downside)}</span></b>
-        <small>凸性 {times(v.convexity)}{v.convexity != null ? `（上行约为下行的 ${v.convexity.toFixed(1)} 倍）` : ""} · 目标 {times(v.target)}{capped ? `（中位 ${v.median!.toFixed(0)}x，上限 ${v.target!.toFixed(0)}x）` : ""}</small>
+        <b className="updown"><span className="up">{v.upside != null && v.upside >= 0 ? `+${pct(v.upside, 1)}` : pct(v.upside, 1)}</span> / <span className="down">{pct(v.downside, 1)}</span></b>
+        <small>凸性 {times(v.convexity)}{v.convexity != null && v.downside != null && v.downside > -0.01 ? " · 压力价接近参考价，赔率对价格变化敏感" : ""} · 目标 {times(v.target)}{capped ? `（中位 ${v.median!.toFixed(0)}x，上限 ${v.target!.toFixed(0)}x）` : ""}</small>
       </div>
+      </>}
       <div className="kpi">
         <span>市值与偿债安全垫</span>
-        <b>{money(v.marketCapUsd)}{v.marketCapEstimated && <em title="按股价 × 稀释股数估算">估</em>}</b>
-        <small title={fxTip}>{balanceHuman}</small>
+        <b>{money(v.marketCapUsd)}{v.marketCapEstimated && <em title={estimatedCapNote(e)}>估</em>}</b>
+        <small title={[fxTip,"少数股东权益按账面值作为审慎扣减，具体可动用资金以附注为准。"].filter(Boolean).join(" · ")}>{balanceHuman}<br/>估值计入 {money(v.cashCredit)} · 营运留存 {pct(v.reserveRate ?? null)} 营收 · 正超额现金计入 {pct(v.cashFactor ?? null)}</small>
       </div>
     </div>
   );
@@ -345,7 +368,7 @@ export function JudgementPoints({ e, ai = emptyPic, causes = [], sc = null, iv =
   const checks = e.checks ?? [];
   const last = ttm.at(-1) ?? years.at(-1);
   const trends = checks.filter((c) => c.layer === 1 && c.warn);
-  const l1 = checks.filter((c) => c.layer === 1 && !/^(趋势|去劣|预警)：/.test(c.name));
+  const l1 = checks.filter((c) => c.layer === 1 && isCoreCheck(c));
   const humanVal = (s: string) => s.replace(/([+-]?\d+(?:\.\d+)?)pp/g, (_, n: string) => `${Number(n) >= 0 ? "高 " : "低 "}${Math.abs(Number(n)).toFixed(1)} 个百分点`);
   const trendText = (c: Check) =>
     `${c.name.replace(/^(趋势|去劣|预警)：/, "").replace(/ − 5 年中位$/, "（5 年常态 → 近期）").replace("最近一年收入增速 vs 5 年年均", "营收增速（5 年年均 → 近一年）")}：${humanVal(c.value)}`;
@@ -376,13 +399,18 @@ export function JudgementPoints({ e, ai = emptyPic, causes = [], sc = null, iv =
   const verify: Point[] = [];
   if (v?.multiple != null && v.percentile != null && v.percentile <= 0.2)
     support.push({ text: `当前估值仅 ${v.multiple.toFixed(1)}x P/FCF，比自身过去 ${Math.round((1 - v.percentile) * 100)}% 的时间都便宜（常态中位数 ${v.median?.toFixed(0)}x）`, source: sc?.imputed ? "估值 · 估" : "估值" });
-  if (dcf && dcf.histFcf != null && dcf.impliedGrowth < dcf.histFcf - 0.03)
+  if (dcf?.impliedGrowth != null && dcf.histFcf != null && dcf.impliedGrowth < dcf.histFcf - 0.03)
     support.push({
       text: `市场预期极度悲观：现价隐含未来 ${dcf.years} 年现金流${dcf.impliedGrowth < 0 ? `每年萎缩 ${pct(-dcf.impliedGrowth, 1)}` : `年增仅 ${pct(dcf.impliedGrowth, 1)}`}，而过去 5 年实际年均 ${dcf.histFcf >= 0 ? "+" : ""}${pct(dcf.histFcf, 1)}`,
       source: "预期差",
     });
-  if (last?.fcf != null && last.fcf > 0)
-    support.push({ text: `${last.ttm ? "近 12 个月" : "最近财年"}创造自由现金流 ${money(last.fcf, e.currency, e.fx)}；账上现金 ${money(last.cash, e.currency, e.fx)}、有息负债 ${money(last.debt, e.currency, e.fx)}`, source: "财报底牌" });
+  if (last?.fcf != null && last.fcf > 0) {
+    const floor = netCashFloor(e);
+    const balance = floor != null
+      ? `现金及短投超过总负债 ${money(floor, e.currency, e.fx)}`
+      : `现金及短投 ${money(last.cash, e.currency, e.fx)}、有息负债 ${money(last.debt, e.currency, e.fx)}`;
+    support.push({ text: `${last.ttm ? "近 12 个月" : "最近财年"}自由现金流 ${money(last.fcf, e.currency, e.fx)}，${balance}`, source: "财报底牌" });
+  }
   (e.hints ?? []).filter((h) => h.kind === "positive").forEach((h) => support.push({ text: h.text, source: "量化线索" }));
   ai.latest.forEach((d) => d.result.bull?.[0] && support.push({ text: d.result.bull[0], source: `AI · ${engineShort[d.engine]}` }));
 
@@ -426,12 +454,14 @@ export function JudgementPoints({ e, ai = emptyPic, causes = [], sc = null, iv =
     conflicts.push(`5 年长期底子过关${l1.length ? `（L1 共 ${l1.filter((c) => c.pass).length}/${l1.length} 项达标）` : ""}，但近期业绩边际走弱：${detail}。`);
   }
   if (!conflicts.length && doubters.length && e.stage >= 3)
-    conflicts.push(`量化漏斗三层全过，但 ${doubters.length === ai.latest.length && ai.latest.length > 1 ? `${ai.latest.length} 个模型一致` : doubters.map((d) => engineShort[d.engine]).join("、")}研判为「${aiWord}」，建议重点核对下方看空依据。`);
+    conflicts.push(`量化漏斗三层全过，但 ${doubters.length === ai.latest.length && ai.latest.length > 1 ? `${ai.latest.length} 个模型一致` : doubters.map((d) => engineShort[d.engine]).join("、")}研判为「${aiWord}」，建议重点核对「基本面隐忧」。`);
 
+  const signals=mergeSignals(ai);
   const cols = [
-    { title: "低价主因排查", tone: "info", all: likely, more: onAllCauses ? { label: "查看全部 12 项归因分析", onClick: onAllCauses } : undefined },
+    { title: "低价主因排查", tone: "info", all: likely, more: onAllCauses ? { label: "查看低价归因 →", onClick: onAllCauses } : undefined },
     { title: "错杀依据（看多）", tone: "good", all: pick(support) },
     { title: "基本面隐忧（看空）", tone: "bad", all: pick(against) },
+    ...(["证伪红线","修复验证信号"] as const).flatMap((title,i)=>{const all=signals.filter(x=>x.confirmation===!!i).map(x=>({text:ruleText(x.rule),source:x.sources.join(" · ")}));return all.length?[{title,tone:i?"good":"bad",all}]:[]}),
     { title: "关键待核实项", tone: "warn", all: pick(verify) },
   ];
   return (
@@ -444,7 +474,7 @@ export function JudgementPoints({ e, ai = emptyPic, causes = [], sc = null, iv =
           ))}
         </div>
       )}
-      <div className="jpoints four">
+      <div className={`jpoints ${cols.length >= 5 ? "three" : "four"}`}>
         {cols.map((c) => (
           <PointCol key={c.title} title={c.title} tone={c.tone} items={c.all} more={c.more}
             empty={c.title === "低价主因排查" ? "量化层面暂无单一突出原因" : `暂无条目${ai.latest.length ? "" : "（运行 AI 诊断后自动补充）"}`} />
@@ -457,33 +487,41 @@ export function JudgementPoints({ e, ai = emptyPic, causes = [], sc = null, iv =
 // ---------- falsifiers: parse thresholds from AI text, adopt into the judgement ----------
 
 const metricWords: [RegExp, string][] = [
+  [/净现金环比/, "netCashQoQ"],
   [/毛利率/, "grossMargin"],
   [/(营业|经营)利润率/, "opMargin"],
   [/FCF\s*利润率|自由现金流利润率/, "fcfMargin"],
-  [/收入(同比|增速|增长)/, "revenueGrowth"],
+  [/(?:营收|收入)(同比|增速|增长)/, "revenueGrowth"],
   [/FCF\s*收益率/, "fcfYield"],
   [/股价/, "price"],
   [/F\s*分数|Piotroski/i, "fscore"],
 ];
-const reThreshold = /(低于|跌破|跌到|跌至|降至|降到|小于|少于|<|高于|超过|升破|大于|>)\s*约?\s*\$?\s*(\d+(?:\.\d+)?)\s*(%|美元)?/;
+const reThreshold = /(不低于|不少于|不小于|不高于|不超过|不大于|低于|跌破|跌到|跌至|降至|降到|小于|少于|<=|≤|<|回到|恢复至|高于|超过|升破|大于|>=|≥|>)\s*约?\s*(\$?)\s*([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(%|％|美元|元|个百分点|倍)?(以上|以下)?/;
 
 // parseFalsifiers finds every "metric … below 55%" in a sentence, in the order they appear.
 export function parseFalsifiers(text: string): FalsifyRule[] {
-  const found: { at: number; r: FalsifyRule }[] = [];
-  for (const [re, metric] of metricWords) {
-    const g = new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g");
-    for (const m of text.matchAll(g)) {
-      const rest = text.slice(m.index! + m[0].length, m.index! + m[0].length + 24); // the threshold follows closely
-      const t = reThreshold.exec(rest);
-      if (!t) continue;
-      const below = /低于|跌|降|小于|少于|</.test(t[1]);
-      let value = Number(t[2]);
-      if (t[3] === "%") value /= 100;
-      else if (metric !== "price" && metric !== "fscore") continue; // a ratio needs a percent
-      found.push({ at: m.index!, r: { metric, op: below ? "<" : ">", value, note: text.slice(0, 120) } });
-    }
+  const mentions = metricWords.flatMap(([re, metric]) =>
+    Array.from(text.matchAll(new RegExp(re.source, re.flags + "g")), m => ({ metric, start: m.index, end: m.index + m[0].length }))
+  ).sort((a, b) => a.start - b.start);
+  const found: FalsifyRule[] = [];
+  for (const [index, { metric, end }] of mentions.entries()) {
+    // A different metric or sentence starts a new condition. Never reuse its threshold.
+    const rest = text.slice(end, mentions[index + 1]?.start).split(/[，。；;！!？?\n]/, 1)[0];
+    const match = reThreshold.exec(rest);
+    if (!match || match.index > 24) continue;
+    const [, comparison, dollar, raw, unit, suffix] = match;
+    const ratio = metric !== "price" && metric !== "fscore";
+    if (ratio && unit !== "%" && unit !== "％") continue;
+    if (metric === "price" && unit && unit !== "美元") continue;
+    if (metric === "fscore" && unit || dollar && metric !== "price") continue;
+    const value = Number(raw.replaceAll(",", "")) / (ratio ? 100 : 1);
+    if (!Number.isFinite(value)) continue;
+    const op = /^(≤|<=|不高于|不超过|不大于)$/.test(comparison) || suffix === "以下" ? "<="
+      : /^(≥|>=|不低于|不少于|不小于)$/.test(comparison) || suffix === "以上" ? ">="
+      : /低于|跌|降|小于|少于|</.test(comparison) ? "<" : ">";
+    found.push({ metric, op, value, note: text.slice(0, 120) });
   }
-  return found.sort((a, b) => a.at - b.at).map((f) => f.r).filter((r, i, xs) => xs.findIndex((x) => sameRule(x, r)) === i);
+  return found.filter((r, i, xs) => xs.findIndex((x) => sameRule(x, r)) === i);
 }
 
 export const parseFalsifier = (text: string): FalsifyRule | null => parseFalsifiers(text)[0] ?? null;
@@ -496,7 +534,7 @@ export function fromFalsifier(f: Falsifier): FalsifyRule | null {
 export const sameRule = (a: FalsifyRule, b: FalsifyRule) => a.metric === b.metric && a.op === b.op && Math.abs(a.value - b.value) < 1e-9;
 
 const metricLabel: Record<string, string> = {
-  grossMargin: "毛利率", opMargin: "营业利润率", fcfMargin: "FCF 利润率", revenueGrowth: "收入同比", fcfVsAvg: "最新 FCF / 近期均值",
+  netCashQoQ:"净现金环比", grossMargin: "毛利率", opMargin: "营业利润率", fcfMargin: "FCF 利润率", revenueGrowth: "收入同比", fcfVsAvg: "最新 FCF / 近期均值",
   price: "股价", drawdown: "较 5 年高点", fcfYield: "FCF 收益率", percentile: "估值分位", fscore: "F 分数",
 };
 const opSym = { "<": "<", "<=": "≤", ">": ">", ">=": "≥" } as const;
@@ -505,6 +543,32 @@ export const ruleText = (r: FalsifyRule) =>
 
 // ---------- AI diagnosis (brief) ----------
 
+export function mergeSignals(pic: AIPicture) {
+  const out: {rule: FalsifyRule; sources: string[]; confirmation: boolean}[] = [];
+  for (const row of [...pic.latest, ...(pic.rollup ? [pic.rollup] : [])]) {
+    const result = row.result;
+    const lines = "checklist" in result ? result.checklist : result.falsify;
+    const keys: Record<string,string> = {operating_margin:"opMargin",gross_margin:"grossMargin",fcf_margin:"fcfMargin",revenue_yoy:"revenueGrowth",net_cash_qoq:"netCashQoQ"};
+    const green = "confirmation_signals" in result ? (result.confirmation_signals ?? []).filter(c=>keys[c.metric_key]).map(c=>({metric:keys[c.metric_key],op:c.operator,value:c.threshold,note:c.text})) : [];
+    // Current diagnoses also repeat structured rules in the legacy free-text list.
+    const structured = result.falsifiers ?? [];
+    const legacy = (lines ?? []).filter(text => !structured.some(f => f.metric && f.op && f.text === text));
+    const rules = [...green, ...structured.map(fromFalsifier), ...legacy.flatMap(parseFalsifiers)];
+    for (const rule of rules) {
+      if (!rule || !Number.isFinite(rule.value)) continue;
+      const source = engineShort[row.engine];
+      const existing = out.find(x => sameRule(x.rule, rule));
+      if (existing) {
+        if (!existing.sources.includes(source)) existing.sources.push(source);
+      } else {
+        const confirmation = Object.values(keys).includes(rule.metric) && rule.op.startsWith(">");
+        out.push({rule, sources:[source], confirmation});
+      }
+    }
+  }
+  return out;
+}
+
 export function AIBrief({ ai, pic, rules, onToggleRule, children }: {
   ai: AI;
   pic: AIPicture;
@@ -512,30 +576,27 @@ export function AIBrief({ ai, pic, rules, onToggleRule, children }: {
   onToggleRule: (r: FalsifyRule) => void;
   children?: React.ReactNode; // the full per-model analysis, collapsed
 }) {
-  const head = pic.rollup ?? pic.latest[0];
-  const open = pic.rollup ? pic.rollup.result.open : pic.latest.flatMap((d) => d.result.watch ?? []);
-  const check = pic.rollup ? pic.rollup.result.checklist : pic.latest.flatMap((d) => d.result.falsify ?? []);
-  const structured = [...(pic.rollup?.result.falsifiers ?? []), ...pic.latest.flatMap((d) => d.result.falsifiers ?? [])]
-    .map((f) => ({ f, r: fromFalsifier(f) }))
-    .filter((x): x is { f: Falsifier; r: FalsifyRule } => !!x.r);
-  const jobs = ai.pending.filter((p) => p.kind !== "xpulse");
+  const head = diagnosisSummary(pic);
+  const open = pic.rollup ? pic.rollup.result.open ?? [] : pic.latest.flatMap((d) => d.result.confirmation_signals ? d.result.dataIssues ?? [] : d.result.watch ?? []);
+  const check = pic.rollup ? pic.rollup.result.checklist ?? [] : pic.latest.flatMap((d) => d.result.falsify ?? []);
+  const signals = mergeSignals(pic);
+  const jobs = ai.pending.filter((p) => (p.kind === "diagnosis" || p.kind === "rollup"));
   const Adopt = ({ r }: { r: FalsifyRule }) => {
     const on = rules.some((x) => sameRule(x, r));
+    const full = !on && rules.length >= 10;
     return (
-      <button className={`adopt ${on ? "on" : ""}`} onClick={() => onToggleRule(r)} title={on ? "再点一次取消采纳" : "加入右侧「证伪条件」，之后自动检查"}>
-        {on ? `✓ 已采纳：${ruleText(r)}` : `+ 采纳为证伪条件（${ruleText(r)}）`}
+      <button className={`adopt ${on ? "on" : ""}`} disabled={full} onClick={() => onToggleRule(r)} title={on ? "再点一次取消采纳" : full ? "请先在「我的判断」移除其他条件" : "加入「我的判断」中的证伪条件，保存后自动检查"}>
+        {on ? `✓ 已采纳：${ruleText(r)}` : full ? "证伪条件已达 10 条上限" : `+ 采纳为证伪条件（${ruleText(r)}）`}
       </button>
     );
   };
-  const uniq = <T,>(xs: T[], key: (x: T) => string) => xs.filter((x, i) => xs.findIndex((y) => key(y) === key(x)) === i);
-  const extra = uniq(structured, (x) => ruleText(x.r)).filter((x) => !check.slice(0, 5).some((t) => parseFalsifiers(t).some((p) => sameRule(p, x.r))));
   return (
     <div className="card aibrief">
       <div className="card-head">
         <strong>AI 诊断</strong>
         <span>{jobs.length ? <><i className="spinner" /> {jobs.map((j) => engineShort[j.engine]).join("、")} 诊断中</> : "多模型对比"}</span>
       </div>
-      {!head && !jobs.length && <p className="profile-loading">暂无记录，展开下方选模型运行，或在首页批量诊断。</p>}
+      {!head && !jobs.length && !children && <button className="btn" onClick={() => ai.request("diagnosis")}>基于当前快照运行诊断</button>}
       {head && (
         <>
           <div className="aib-top">
@@ -545,7 +606,7 @@ export function AIBrief({ ai, pic, rules, onToggleRule, children }: {
             </div>
             <p>
               {head.result.summary}
-              <span className="muted"> {pic.rollup ? "综合" : ""} {pic.latest.map((d) => `${engineShort[d.engine]}${d.model ? ` ${d.model}` : ""}`).join(" · ")} · {when(head.at)}</span>
+              <span className="muted aib-meta">{pic.rollup ? "综合 · " : ""}{pic.latest.map((d) => `${engineShort[d.engine]}${d.model ? ` ${d.model}` : ""}`).join(" · ")} · {when(head.at)}</span>
             </p>
           </div>
           <div className="aib-cols">
@@ -555,26 +616,16 @@ export function AIBrief({ ai, pic, rules, onToggleRule, children }: {
             </div>
             <div>
               <h4>待核实</h4>
-              {check.slice(0, 5).map((t, i) => (
-                <div key={i} className="aib-item">
-                  <p>{t}</p>
-                  <div className="adopts">{parseFalsifiers(t).map((r, k) => <Adopt key={k} r={r} />)}</div>
-                </div>
-              ))}
-              {extra.slice(0, 3).map((x, i) => (
-                <div key={`s${i}`} className="aib-item">
-                  <p>{x.f.text}</p>
-                  <Adopt r={x.r} />
-                </div>
-              ))}
+              {Array.from(new Set(check)).filter(t => !parseFalsifiers(t).length).slice(0,5).map(t => <p key={t}>{t}</p>)}
+              {signals.map(({rule, sources, confirmation}) => <div key={ruleText(rule)} className="aib-item">
+                <b className={confirmation ? "good" : ""}>{confirmation ? "修复验证信号" : "证伪红线"}</b> · {sources.join(" · ")}
+                <p>{ruleText(rule)}</p>{!confirmation && <Adopt r={rule} />}
+              </div>)}
             </div>
           </div>
         </>
       )}
-      <details className="aib-more">
-        <summary>各模型详细分析与诊断记录（{(ai.items ?? []).filter((d) => d.kind === "diagnosis").length} 次）· 重新诊断</summary>
-        {children}
-      </details>
+      {children}
     </div>
   );
 }
@@ -608,32 +659,16 @@ const sentimentLabel = { bullish: "偏多", bearish: "偏空", mixed: "多空交
 const fmtRatioHuman = (r: number) =>
   r >= 2 ? `放量 ${r.toFixed(1)} 倍` : r >= 1.06 ? `+${Math.round((r - 1) * 100)}%` : r <= 0.94 ? `−${Math.round((1 - r) * 100)}%` : "持平";
 
-// One line for the folded sentiment card.
-export function sentimentSummary(profile: Profile | null, pic: AIPicture, e: Evaluation) {
-  const series = profile?.attention?.series ?? [];
-  const vol = series.find((s) => s.key === "volume");
-  const wiki = series.find((s) => s.key !== "volume");
-  const p = pic.pulse?.result;
-  const ratios = series.map((s) => s.ratio).filter((r): r is number => r != null);
-  const cooling = ratios.length > 0 && ratios.every((r) => r < 0.85);
-  const heating = ratios.some((r) => r >= 1.3);
-  const bits = [
-    vol?.ratio != null ? `成交量 ${fmtRatioHuman(vol.ratio)}` : "",
-    wiki?.ratio != null ? `百科热度 ${fmtRatioHuman(wiki.ratio)}` : "",
-    p ? `X 舆论${sentimentLabel[p.sentiment] ?? p.sentiment}（${p.sentimentScore > 0 ? "+" : ""}${p.sentimentScore}）` : "尚未检索 X 舆情",
-    heating ? "市场关注升温" : cooling ? ((e.valuation?.drawdown ?? 0) <= -0.4 ? "深跌缩量，渐被市场遗忘" : "交投热度降温") : "",
-  ].filter(Boolean);
-  const tag = p ? (p.sentimentScore <= -2 ? "舆论偏空" : p.sentimentScore >= 2 ? "舆论偏多" : sentimentLabel[p.sentiment] ?? "") : heating ? "热度升温" : cooling ? "热度退潮" : "";
-  const tone = p ? (p.sentimentScore <= -2 ? "bad" : p.sentimentScore >= 2 ? "good" : "warn") : "";
-  return { text: bits.join(" · "), tag, tone };
-}
-
-export function MarketSentiment({ e, profile, ai, pic }: { e: Evaluation; profile: Profile | null; ai: AI; pic: AIPicture }) {
+export function MarketSentiment({ e, profile, error, ai, pic }: { e: Evaluation; profile: Profile | null; error?: string; ai: AI; pic: AIPicture }) {
   const [status, setStatus] = useState<AIStatus | null>(null);
+  const [statusFailed, setStatusFailed] = useState(false);
   useEffect(() => {
-    aiApi.status().then(setStatus).catch(() => {});
+    aiApi.status().then(setStatus).catch(() => setStatusFailed(true));
   }, []);
-  const grok = status?.engines.find((x) => x.name === "grok");
+  const grok = status?.engines?.find((x) => x.name === "grok");
+  const grokHint = grok?.available ? "点击右上角可调取近 30 天多空争论"
+    : grok ? "未找到本机 Grok 命令"
+    : status || statusFailed ? "未获取引擎状态" : "正在检查本机 Grok…";
   const series = (profile?.attention?.series ?? []).filter((s) => s.key !== "wiki_zh" || !(profile?.attention?.series ?? []).some((x) => x.key === "wiki_en"));
   const p = pic.pulse?.result;
   const searching = ai.has("xpulse");
@@ -641,7 +676,9 @@ export function MarketSentiment({ e, profile, ai, pic }: { e: Evaluation; profil
   const cooling = ratios.length > 0 && ratios.every((r) => r < 0.85);
   const heating = ratios.some((r) => r >= 1.3);
   const dd = e.valuation?.drawdown ?? 0;
-  const lead = heating
+  const lead = !ratios.length
+    ? (profile || error ? "缺少可比数据，暂无法判断市场热度变化。" : "")
+    : heating
     ? "近期交投与搜索明显升温，留意是否有突发催化剂或情绪宣泄。"
     : cooling && dd <= -0.4
       ? "股价深跌叠加交投冷却，抛压与市场关注度同步退潮，呈现典型的「无人问津」状态。"
@@ -667,23 +704,23 @@ export function MarketSentiment({ e, profile, ai, pic }: { e: Evaluation; profil
             <small title={heat(s.ratio).label}>近 30 日均 {compact(s.recent)} · 平日 {compact(s.base)}</small>
           </div>
         ))}
-        {series.length === 0 && <div className="kpi"><span>市场热度</span><b>—</b><small>{profile ? "暂无有效热度数据" : "正在调取…"}</small></div>}
+        {series.length === 0 && <div className="kpi"><span>市场热度</span><b>—</b><small>{error ? "热度数据获取失败" : profile ? "暂无有效热度数据" : "正在调取…"}</small></div>}
         <div className="kpi">
           <span>X 社区舆情（Grok）</span>
           {p ? (
             <>
-              <b className={p.sentimentScore <= -2 ? "neg" : p.sentimentScore >= 2 ? "pos" : ""}>{sentimentLabel[p.sentiment] ?? p.sentiment} {p.sentimentScore > 0 ? "+" : ""}${p.sentimentScore}</b>
-              <small>{when(pic.pulse!.at)} · 当时股价 ${pic.pulse!.price.toFixed(2)}</small>
+              <b className={p.sentimentScore <= -2 ? "neg" : p.sentimentScore >= 2 ? "pos" : ""}>{sentimentLabel[p.sentiment] ?? p.sentiment} {p.sentimentScore > 0 ? "+" : ""}{p.sentimentScore}</b>
+              <small>{when(pic.pulse!.at)} · 当时股价 {pic.pulse!.price > 0 ? usd(pic.pulse!.price) : "未知"}</small>
             </>
           ) : (
             <>
               <b>未检索</b>
-              <small>{searching ? "正在检索近 30 天讨论…" : grok && !grok.available ? "本机 Grok 尚未登录" : "点击右上角可调取近 30 天多空争论"}</small>
+              <small>{searching ? "正在检索近 30 天讨论…" : grokHint}</small>
             </>
           )}
         </div>
       </div>
-      <p className="sent-lead">{lead}{p ? ` X 上的主线：${p.summary}` : ""}</p>
+      {(lead || p) && <p className="sent-lead">{lead}{p ? ` X 上的主线：${p.summary}` : ""}</p>}
       <details className="sent-more">
         <summary>多空观点与待核实传闻{series.length ? " · 关注度走势" : ""}</summary>
         {p && (
@@ -706,7 +743,7 @@ export function MarketSentiment({ e, profile, ai, pic }: { e: Evaluation; profil
         )}
         {series.length > 0 && <div className="att-grid">{series.map((s) => <AttentionChart key={s.key} s={s} />)}</div>}
         <p className="small muted sent-foot">
-          成交量看资金热度，维基看公众关注，X 帖子已校验 ID 时间。
+          成交量看资金热度，维基看公众关注。{p?.posts?.length ? "X 帖子已校验 ID 时间。" : ""}
           {p?.coverage ? ` 检索范围：${p.coverage}` : ""}
         </p>
         {pic.pulse && <GrokCall row={pic.pulse} />}

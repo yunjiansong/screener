@@ -1,0 +1,205 @@
+mode: rule
+log-level: warning
+tcp-concurrent: true
+unified-delay: true
+find-process-mode: "off"
+
+# 普通域名用国内 DNS；GFWList / AI 域名经代理用 Cloudflare 解析
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "+.local"
+    - "+.msftconnecttest.com"
+    - "+.msftncsi.com"
+    - "localhost.ptlogin2.qq.com"
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  proxy-server-nameserver:
+    - 223.5.5.5
+  nameserver-policy:
+    "rule-set:gfwlist": "https://1.1.1.1/dns-query#Proxy"
+    "+.openai.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.chatgpt.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.oaistatic.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.oaiusercontent.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.sora.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.anthropic.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.claude.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.claude.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.claudeusercontent.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.gemini.google.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.aistudio.google.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.generativelanguage.googleapis.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.ai.google.dev": "https://1.1.1.1/dns-query#Proxy"
+    "+.deepmind.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.deepmind.google": "https://1.1.1.1/dns-query#Proxy"
+    "+.notebooklm.google": "https://1.1.1.1/dns-query#Proxy"
+    "+.notebooklm.google.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.perplexity.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.pplx.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.x.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.grok.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.copilot.microsoft.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.bing.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.bingapis.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.githubcopilot.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.cursor.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.cursor.sh": "https://1.1.1.1/dns-query#Proxy"
+    "+.cursorapi.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.huggingface.co": "https://1.1.1.1/dns-query#Proxy"
+    "+.hf.co": "https://1.1.1.1/dns-query#Proxy"
+    "+.openrouter.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.mistral.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.cohere.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.groq.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.poe.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.character.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.midjourney.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.elevenlabs.io": "https://1.1.1.1/dns-query#Proxy"
+    "+.suno.com": "https://1.1.1.1/dns-query#Proxy"
+    "+.meta.ai": "https://1.1.1.1/dns-query#Proxy"
+    "+.manus.im": "https://1.1.1.1/dns-query#Proxy"
+
+# GFWList 规则经代理下载；更新依赖代理及下载地址可用
+rule-providers:
+  gfwlist:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/gfw.txt
+    path: ./ruleset/gfw.yaml
+    interval: 86400
+    proxy: Proxy
+
+proxies:
+  - name: "aliyun_tokyo"
+    type: vless
+    server: 8.216.100.198
+    port: 443
+    uuid: 6adcfd7a-106b-49c0-8959-74fa719da7f3
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: www.yahoo.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: 0N6-f97Ye38njk2vs-7He9RxFNcLkuLmJjq_1DQZbj8
+      short-id: bac05742ac489fb2
+
+  - name: "aliyun_us"
+    type: vless
+    server: 47.85.205.66
+    port: 443
+    uuid: 8a38810a-4020-4fb8-a3d4-e24f14231051
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: www.yahoo.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: iBBKKslRj4eAJ50_5V_k9PdNhj5l2fUBCK8HkTd-skc
+      short-id: 0f8086a7bb7d601f
+
+  - name: "gcp-us-west"
+    type: vless
+    server: 35.212.143.136
+    port: 443
+    uuid: 6adcfd7a-106b-49c0-8959-74fa719da7f3
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: www.yahoo.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: 0N6-f97Ye38njk2vs-7He9RxFNcLkuLmJjq_1DQZbj8
+      short-id: bac05742ac489fb2
+
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "aliyun_tokyo"
+      - "aliyun_us"
+      - "gcp-us-west"
+
+
+rules:
+  - IP-CIDR,8.216.100.198/32,DIRECT,no-resolve
+  - IP-CIDR,47.85.205.66/32,DIRECT,no-resolve
+  - IP-CIDR,35.212.143.136/32,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  # AI 服务
+  - DOMAIN-SUFFIX,openai.com,Proxy
+  - DOMAIN-SUFFIX,chatgpt.com,Proxy
+  - DOMAIN-SUFFIX,oaistatic.com,Proxy
+  - DOMAIN-SUFFIX,oaiusercontent.com,Proxy
+  - DOMAIN-SUFFIX,sora.com,Proxy
+  - DOMAIN-SUFFIX,anthropic.com,Proxy
+  - DOMAIN-SUFFIX,claude.ai,Proxy
+  - DOMAIN-SUFFIX,claude.com,Proxy
+  - DOMAIN-SUFFIX,claudeusercontent.com,Proxy
+  - DOMAIN-SUFFIX,gemini.google.com,Proxy
+  - DOMAIN-SUFFIX,aistudio.google.com,Proxy
+  - DOMAIN-SUFFIX,generativelanguage.googleapis.com,Proxy
+  - DOMAIN-SUFFIX,ai.google.dev,Proxy
+  - DOMAIN-SUFFIX,deepmind.com,Proxy
+  - DOMAIN-SUFFIX,deepmind.google,Proxy
+  - DOMAIN-SUFFIX,notebooklm.google,Proxy
+  - DOMAIN-SUFFIX,notebooklm.google.com,Proxy
+  - DOMAIN-SUFFIX,perplexity.ai,Proxy
+  - DOMAIN-SUFFIX,pplx.ai,Proxy
+  - DOMAIN-SUFFIX,x.ai,Proxy
+  - DOMAIN-SUFFIX,grok.com,Proxy
+  - DOMAIN-SUFFIX,copilot.microsoft.com,Proxy
+  - DOMAIN-SUFFIX,bing.com,Proxy
+  - DOMAIN-SUFFIX,bingapis.com,Proxy
+  - DOMAIN-SUFFIX,githubcopilot.com,Proxy
+  - DOMAIN-SUFFIX,cursor.com,Proxy
+  - DOMAIN-SUFFIX,cursor.sh,Proxy
+  - DOMAIN-SUFFIX,cursorapi.com,Proxy
+  - DOMAIN-SUFFIX,huggingface.co,Proxy
+  - DOMAIN-SUFFIX,hf.co,Proxy
+  - DOMAIN-SUFFIX,openrouter.ai,Proxy
+  - DOMAIN-SUFFIX,mistral.ai,Proxy
+  - DOMAIN-SUFFIX,cohere.com,Proxy
+  - DOMAIN-SUFFIX,groq.com,Proxy
+  - DOMAIN-SUFFIX,poe.com,Proxy
+  - DOMAIN-SUFFIX,character.ai,Proxy
+  - DOMAIN-SUFFIX,midjourney.com,Proxy
+  - DOMAIN-SUFFIX,elevenlabs.io,Proxy
+  - DOMAIN-SUFFIX,suno.com,Proxy
+  - DOMAIN-SUFFIX,meta.ai,Proxy
+  - DOMAIN-SUFFIX,manus.im,Proxy
+  # 测速 / Netflix
+  - DOMAIN-SUFFIX,speedtest.net,Proxy
+  - DOMAIN-SUFFIX,ooklaserver.net,Proxy
+  - DOMAIN-SUFFIX,fast.com,Proxy
+  - DOMAIN-SUFFIX,nflxvideo.net,Proxy
+  # Telegram 客户端直接连接的目标 IP 经代理
+  - IP-CIDR,91.108.4.0/22,Proxy,no-resolve
+  - IP-CIDR,91.108.8.0/22,Proxy,no-resolve
+  - IP-CIDR,91.108.12.0/22,Proxy,no-resolve
+  - IP-CIDR,91.108.16.0/22,Proxy,no-resolve
+  - IP-CIDR,91.108.20.0/22,Proxy,no-resolve
+  - IP-CIDR,91.108.56.0/22,Proxy,no-resolve
+  - IP-CIDR,91.105.192.0/23,Proxy,no-resolve
+  - IP-CIDR,149.154.160.0/20,Proxy,no-resolve
+  - IP-CIDR,95.161.64.0/20,Proxy,no-resolve
+  - IP-CIDR,185.76.151.0/24,Proxy,no-resolve
+  # GFWList
+  - RULE-SET,gfwlist,Proxy
+  - MATCH,DIRECT

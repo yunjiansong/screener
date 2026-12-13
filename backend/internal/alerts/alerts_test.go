@@ -4,6 +4,9 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
+
+	"stockscreener/internal/screen"
 )
 
 func TestMerge(t *testing.T) {
@@ -21,7 +24,12 @@ func TestMerge(t *testing.T) {
 
 func TestRePrice(t *testing.T) {
 	// Screened at $100 with $10B cap and $1B normalized FCF (10x); price falls to $80.
-	mcap, mult, yield, pctl, up, dd := rePrice(80, 100, 10e9, 1e9, 160, 30, ptr(20.0), []float64{8, 9, 12, 20, 25})
+	v := &screen.Valuation{Price: 100, MarketCapUSD: 10e9, NormFCFUSD: 1e9, High5y: 160, Multiple: ptr(10.0), Median: ptr(20.0)}
+	start := time.Date(2022, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i <= 40; i++ {
+		v.Series = append(v.Series, screen.Point{Date: start.AddDate(0, i, 0).Format(time.DateOnly), Multiple: ptr([]float64{8, 9, 12, 20, 25}[i%5])})
+	}
+	mcap, mult, yield, pctl, up, dd := rePrice(80, v, 30)
 	near := func(name string, got, want float64) {
 		if math.Abs(got-want) > 1e-9 {
 			t.Errorf("%s = %v, want %v", name, got, want)
@@ -33,6 +41,13 @@ func TestRePrice(t *testing.T) {
 	near("percentile", *pctl, 0.2) // 8 ≤ 8
 	near("upside", *up, 1.5)       // 20/8 - 1
 	near("drawdown", dd, -0.5)
+	v.MaxTargetMultiple = 12
+	_, _, _, _, capped, _ := rePrice(80, v, 30)
+	near("snapshot cap", *capped, .5)
+	v.Series = v.Series[:36] // 35 completed months and a current quote.
+	if _, _, _, rank, _, _ := rePrice(80, v, 30); rank != nil {
+		t.Fatalf("short history produced percentile %g", *rank)
+	}
 }
 
 func TestLevelConditions(t *testing.T) {

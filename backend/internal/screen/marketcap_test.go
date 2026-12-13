@@ -15,7 +15,7 @@ func TestHistoricalMarketCaps(t *testing.T) {
 	now := time.Date(2024, 1, 31, 0, 0, 0, 0, time.UTC)
 	c := &model.Company{Currency: "USD"}
 	for y := 2012; y <= 2023; y++ {
-		c.Years = append(c.Years, model.Year{End: fmt.Sprintf("%d-12-31", y), FCF: model.F(100e6)})
+		c.Years = append(c.Years, model.Year{End: fmt.Sprintf("%d-12-31", y), OCF: model.F(120e6), Capex: model.F(20e6), SBC: model.F(10e6), FCF: model.F(100e6)})
 	}
 	cfg := config.Default().Convexity
 	// Each period has 40, 10, and 10 months respectively. Shares are in millions.
@@ -91,5 +91,22 @@ func TestHistoricalMarketCaps(t *testing.T) {
 				t.Fatal("statistics require 36 historical months")
 			}
 		})
+	}
+}
+
+func TestQuoteUsesTradingDayFromPriceSource(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	m := &Market{Chart: &yahoo.Chart{Price: 90, PriceDate: "2026-12-11", Bars: []yahoo.Bar{{Date: "2026-12-01", Close: 90}}}}
+	q := QuoteFrom(m, now)
+	if q == nil || q.Price != 90 || q.Date != "2026-12-11" || q.Drawdown != nil {
+		t.Fatalf("a single dated quote should only establish the spot price: %+v", q)
+	}
+	m.Daily = &yahoo.Chart{Bars: []yahoo.Bar{{Date: "2026-12-09", Close: 98}, {Date: "2026-12-10", Close: 100}}}
+	if q := QuoteFrom(m, now); q.Date != "2026-12-11" || q.Price != 90 || q.SMA != nil {
+		t.Fatalf("older daily bar replaced a dated spot: %+v", q)
+	}
+	m.Chart.PriceDate = "2026-12-08"
+	if q := QuoteFrom(m, now); q.Date != "2026-12-10" || q.Price != 100 {
+		t.Fatalf("older monthly spot replaced more recent daily history: %+v", q)
 	}
 }

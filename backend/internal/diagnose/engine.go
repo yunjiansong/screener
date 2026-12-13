@@ -24,13 +24,22 @@ import (
 // For diagnoses the agent gets all data in the prompt and no tools (or the most restrictive
 // mode the CLI offers), running in an empty scratch directory.
 
-var engineNames = map[string]string{"codex": "Codex（ChatGPT 订阅）", "claude": "Claude Code（Claude 订阅）",
-	"agy": "Antigravity（Google 账号 · Gemini）", "grok": "Grok（X / xAI 账号）"}
+// Engines in display order, derived from registered adapters.
+var Engines = func() []string {
+	out := make([]string, len(adapters))
+	for i, a := range adapters {
+		out[i] = a.Name()
+	}
+	return out
+}()
 
-// Engines in display order.
-var Engines = []string{"codex", "claude", "agy", "grok"}
+func validEngine(e string) bool { _, ok := adapterByName[e]; return ok }
 
-func validEngine(e string) bool { _, ok := engineNames[e]; return ok }
+// ManualOnly reports whether an engine is reserved for explicit manual runs (e.g. limited quota).
+func ManualOnly(e string) bool {
+	a, ok := adapterByName[e]
+	return ok && a.ManualOnly()
+}
 
 // findBinary looks on PATH, then in the usual per-user install locations (a server started
 // by launchd may have a minimal PATH).
@@ -41,12 +50,12 @@ func findBinary(name string) string {
 	home, _ := os.UserHomeDir()
 	for _, dir := range []string{".local/bin", "." + name + "/bin", ".npm-global/bin", "bin"} {
 		p := filepath.Join(home, dir, name)
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+		if _, err := exec.LookPath(p); err == nil {
 			return p
 		}
 	}
 	for _, p := range []string{"/opt/homebrew/bin/" + name, "/usr/local/bin/" + name} {
-		if _, err := os.Stat(p); err == nil {
+		if _, err := exec.LookPath(p); err == nil {
 			return p
 		}
 	}
@@ -58,37 +67,23 @@ type EngineStatus struct {
 	Label     string `json:"label"`
 	Path      string `json:"path"`
 	Available bool   `json:"available"`
-	Detail    string `json:"detail"` // version / login state, or why it is unavailable
+	Detail    string `json:"detail"`
 }
 
-func engineStatus(ctx context.Context, name string) EngineStatus {
-	st := EngineStatus{Name: name, Label: engineNames[name], Path: findBinary(name)}
+// Passive discovery only. Even --version and models can launch network requests.
+// Login is checked by the CLI when a job actually runs.
+func engineStatus(name string) EngineStatus {
+	a, ok := adapterByName[name]
+	if !ok {
+		return EngineStatus{Name: name, Detail: "未知引擎 " + name}
+	}
+	st := EngineStatus{Name: name, Label: a.Label(), Path: findBinary(name)}
 	if st.Path == "" {
 		st.Detail = "没有找到 " + name + " 命令"
 		return st
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	ver, _ := exec.CommandContext(ctx, st.Path, "--version").CombinedOutput()
-	st.Detail = strings.TrimSpace(string(ver))
 	st.Available = true
-	switch name {
-	case "codex":
-		out, err := exec.CommandContext(ctx, st.Path, "login", "status").CombinedOutput()
-		login := strings.TrimSpace(string(out))
-		if err != nil || !strings.Contains(strings.ToLower(login), "logged in") {
-			st.Available = false
-			st.Detail += " · 未登录：在终端运行 codex login，选择用 ChatGPT 账号登录"
-		} else {
-			st.Detail += " · " + login
-		}
-	case "grok": // "grok models" prints "You are not authenticated." when signed out
-		out, _ := exec.CommandContext(ctx, st.Path, "models").CombinedOutput()
-		if strings.Contains(strings.ToLower(string(out)), "not authenticated") {
-			st.Available = false
-			st.Detail += " · 未登录：在终端运行 grok login"
-		}
-	}
+	st.Detail = "已找到本机命令，尚未验证登录"
 	return st
 }
 
@@ -177,8 +172,12 @@ type runOpts struct {
 	Timeout       time.Duration
 }
 
-// run sends prompt to the engine and returns the JSON object matching schema.
+// run sends prompt to the engine's EngineAdapter and returns the JSON object matching schema.
 func run(ctx context.Context, o runOpts, workDir, prompt string, schema []byte) (*runOutput, error) {
+	adapter, ok := adapterByName[o.Engine]
+	if !ok {
+		return nil, fmt.Errorf("未知引擎 %q", o.Engine)
+	}
 	bin := findBinary(o.Engine)
 	if bin == "" {
 		return nil, fmt.Errorf("没有找到 %s 命令", o.Engine)
@@ -199,63 +198,9 @@ func run(ctx context.Context, o runOpts, workDir, prompt string, schema []byte) 
 	if err := os.WriteFile(promptFile, []byte(prompt), 0o644); err != nil {
 		return nil, err
 	}
-	var args []string
-	stdin := ""
-	switch o.Engine {
-	case "codex":
-		schemaFile := filepath.Join(dir, "schema.json")
-		if err := os.WriteFile(schemaFile, schema, 0o644); err != nil {
-			return nil, err
-		}
-		args = []string{"exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-C", dir,
-			"--output-schema", schemaFile, "-o", outFile, "--color", "never"}
-		if m, eff, ok := strings.Cut(o.Model, ":"); ok {
-			args = append(args, "--ignore-user-config")
-			if m != "" {
-				args = append(args, "-m", m)
-			}
-			if eff != "" {
-				args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", eff))
-			}
-		} else {
-			args = append(args, "-c", "notify=[]", "-c", "mcp_servers={}", "-c", `web_search="disabled"`)
-			if o.Model != "" {
-				args = append(args, "-m", o.Model)
-			}
-		}
-		args, stdin = append(args, "-"), prompt
-	case "claude":
-		args = []string{"-p", "--output-format", "json", "--json-schema", string(schema), "--tools", "", "--no-session-persistence"}
-		if o.Model != "" {
-			args = append(args, "--model", o.Model)
-		}
-		stdin = prompt
-	case "agy":
-		args = []string{"-p", prompt, "--output-format", "json", "--json-schema", string(schema), "--sandbox",
-			"--disable-slash-commands", "--print-timeout", o.Timeout.String()}
-		if o.Model != "" {
-			args = append(args, "--model", o.Model)
-		}
-	case "grok":
-		// Grok's --tools allow-list silently falls back to *all* tools when a name is unknown, so
-		// tools are removed by deny-list instead, and nothing is auto-approved: dontAsk denies
-		// anything not explicitly allowed. The X search tools run on xAI's side.
-		deny := grokLocalTools
-		if !o.Search {
-			deny += "," + grokSearchTools
-		}
-		args = []string{"--prompt-file", promptFile, "--output-format", "json", "--json-schema", string(schema),
-			"--cwd", dir, "--no-subagents", "--no-plan", "--disallowed-tools", deny, "--permission-mode", "dontAsk"}
-		if o.Search {
-			args = append(args, "--allow", "web_search", "--allow", "web_fetch", "--allow", "open_page", "--max-turns", "40")
-		} else {
-			args = append(args, "--disable-web-search", "--max-turns", "4")
-		}
-		if o.Model != "" {
-			args = append(args, "-m", o.Model)
-		}
-	default:
-		return nil, fmt.Errorf("未知引擎 %q", o.Engine)
+	args, stdin, err := adapter.BuildInvocation(o, dir, promptFile, outFile, prompt, schema)
+	if err != nil {
+		return nil, err
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
@@ -266,8 +211,6 @@ func run(ctx context.Context, o runOpts, workDir, prompt string, schema []byte) 
 		if ctx.Err() == context.DeadlineExceeded {
 			return nil, fmt.Errorf("%s 超过 %s 没有返回", o.Engine, o.Timeout)
 		}
-		// agy / grok print a JSON envelope even on failure; its "error" field is the useful part
-		// (the tail of stdout is mostly the echoed schema).
 		var env struct {
 			Error string `json:"error"`
 		}
@@ -277,40 +220,12 @@ func run(ctx context.Context, o runOpts, workDir, prompt string, schema []byte) 
 		return nil, fmt.Errorf("%s 运行失败：%v：%s", o.Engine, err, tail(stderr.String()+stdout.String(), 600))
 	}
 
-	out := &runOutput{Model: o.Model, Meta: CallMeta{Command: commandLine(o.Engine, args), Search: o.Search}}
-	if o.Engine == "grok" {
-		out.Meta.MaxTurns = 4
-		if o.Search {
-			out.Meta.MaxTurns, out.Meta.Tools = 40, grokXTools
-		}
+	out, err := adapter.ParseOutput(o, outFile, stdout.Bytes(), stderr.Bytes())
+	if err != nil {
+		return nil, err
 	}
-	if o.Engine != "codex" {
-		usageOf(stdout.Bytes(), &out.Meta)
-	}
-	if o.Engine == "codex" {
-		b, err := os.ReadFile(outFile)
-		if err != nil {
-			return nil, fmt.Errorf("codex 没有输出结果：%s", tail(stderr.String()+stdout.String(), 600))
-		}
-		out.JSON = extractJSON(b)
-		if out.Model == "" { // the run log header names the model, e.g. "model: gpt-…"
-			for _, line := range strings.Split(stderr.String()+"\n"+stdout.String(), "\n") {
-				if m, ok := strings.CutPrefix(strings.TrimSpace(line), "model: "); ok {
-					out.Model = m
-					break
-				}
-			}
-		}
-	} else {
-		js, model, err := parseEnvelope(o.Engine, stdout.Bytes())
-		if err != nil {
-			return nil, err
-		}
-		out.JSON = js
-		if out.Model == "" {
-			out.Model = model
-		}
-	}
+	out.Meta.Command = commandLine(o.Engine, args)
+	out.Meta.Search = o.Search
 	if !json.Valid(out.JSON) {
 		return nil, fmt.Errorf("%s 返回的不是有效 JSON：%s", o.Engine, tail(string(out.JSON), 400))
 	}

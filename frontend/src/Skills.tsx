@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { berkshireTemplates } from "./skillTemplates";
 import {
   AIStatus,
@@ -8,17 +8,19 @@ import {
   SkillInput,
   SkillPending,
   SkillRun,
-  aiApi,
   engineOrder,
   engineShort,
   includeLabel,
+  sameFiling,
   skillApi,
 } from "./api";
-import { when } from "./AI";
+import { useEngineStatus, noEngineList, when } from "./AI";
 import { Markdown } from "./Markdown";
+import { useUnsavedChanges } from "./useUnsavedChanges";
+import "./Skills.css";
 
-// Skills replace the built-in analysis: your own instructions, run over the company's facts
-// only (no screening stance or guidance). Results are kept per company.
+// Custom instructions support prompt preview/export. Only built-in templates
+// can be submitted to the analysis queue from a company page.
 
 const includeKeys = Object.keys(includeLabel) as IncludeKey[];
 
@@ -110,14 +112,7 @@ const templates: { name: string; skill: SkillInput }[] = [
 const emptyInput: SkillInput = templates[0].skill;
 const toInput = (s: Skill): SkillInput => ({ name: s.name, description: s.description, instructions: s.instructions, include: s.include ?? [], engine: s.engine });
 const same = (a: SkillInput, b: SkillInput) => JSON.stringify(a) === JSON.stringify(b);
-
-function useEngines() {
-  const [st, setSt] = useState<AIStatus | null>(null);
-  useEffect(() => {
-    aiApi.status().then(setSt).catch(() => {});
-  }, []);
-  return st;
-}
+const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 function EngineSelect({ value, onChange, status, allowDefault, defaultLabel }: {
   value: EngineName | "";
@@ -133,7 +128,7 @@ function EngineSelect({ value, onChange, status, allowDefault, defaultLabel }: {
         const s = status?.engines?.find((x) => x.name === e);
         return (
           <option key={e} value={e} disabled={s ? !s.available : false}>
-            {engineShort[e]}{s && !s.available ? "（未登录）" : ""}
+            {engineShort[e]}{s && !s.available ? "（未找到命令）" : ""}
           </option>
         );
       })}
@@ -143,68 +138,132 @@ function EngineSelect({ value, onChange, status, allowDefault, defaultLabel }: {
 
 // ---------- the management page ----------
 
+export function SkillPreview({ skill, dirty }: { skill: Skill; dirty: boolean }) {
+  const [ticker, setTicker] = useState("");
+  const [requested, setRequested] = useState<{ ticker: string } | null>(null);
+  const [text, setText] = useState("");
+  const [msg, setMsg] = useState("");
+  const loading = !!requested && !text && !msg;
+
+  useEffect(() => {
+    if (!requested) return;
+    let current = true;
+    skillApi.prompt(requested.ticker, skill.id).then(result => {
+      if (current) {
+        if (result) setText(result);
+        else setMsg("未返回提示词，请重试");
+      }
+    }).catch(error => {
+      if (current) setMsg(`预览失败 · ${reason(error)}`);
+    });
+    return () => { current = false; };
+  }, [requested, skill]);
+
+  const reset = (input: string) => {
+    setTicker(input);
+    setRequested(null);
+    setText("");
+    setMsg("");
+  };
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setMsg("已复制提示词与数据");
+    } catch {
+      setMsg("无法访问剪贴板，请手动选择下方提示词复制");
+    }
+  };
+  return (
+    <details className="skill-preview">
+      <summary>预览完整提示词（指令 + 事实数据）</summary>
+      <form className="preview-row" onSubmit={e => {
+        e.preventDefault();
+        if (loading || !ticker.trim()) return;
+        setText("");
+        setMsg("");
+        setRequested({ ticker: ticker.trim().toUpperCase() });
+      }}>
+        <input type="text" aria-label="预览股票代码" placeholder="股票代码，如 PDD" value={ticker} onChange={e => reset(e.target.value)} />
+        <button className="btn small" disabled={!ticker.trim() || loading}>{loading ? "生成中…" : "生成预览"}</button>
+        {text && <button type="button" className="btn small" onClick={copy}>复制提示词</button>}
+        {dirty && <span className="small muted">预览用已保存版本</span>}
+        {msg && <span className="small muted" role="status">{msg}</span>}
+      </form>
+      {text && <pre className="prompt-preview">{text}</pre>}
+    </details>
+  );
+}
+
 export function SkillsPage() {
   const [items, setItems] = useState<Skill[] | null>(null);
   const [sel, setSel] = useState<number | "new" | null>(null);
   const [draft, setDraft] = useState<SkillInput>(emptyInput);
+  const [original, setOriginal] = useState<SkillInput>(emptyInput);
   const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [attempt, setAttempt] = useState(0);
   const [confirmDel, setConfirmDel] = useState(false);
-  const [preview, setPreview] = useState<{ ticker: string; text: string; loading: boolean }>({ ticker: "", text: "", loading: false });
-  const status = useEngines();
+  const { status } = useEngineStatus();
 
-  const load = useCallback(async (pick?: number) => {
-    const r = await skillApi.list();
-    setItems(r.items);
-    if (pick != null) setSel(pick);
-    else setSel((s) => (s == null && r.items.length ? r.items[0].id : s));
-  }, []);
+  const select = (skill?: Skill, preset?: SkillInput) => {
+    const selected = skill ? toInput(skill) : preset ?? emptyInput;
+    setSel(skill?.id ?? (preset ? "new" : null));
+    setDraft(selected);
+    setOriginal(selected);
+    setConfirmDel(false);
+    setMsg("");
+  };
   useEffect(() => {
-    load().catch((e) => setMsg(String(e.message ?? e)));
-  }, [load]);
+    let current = true;
+    skillApi.list().then(r => {
+      if (!current) return;
+      setItems(r.items);
+      select(r.items[0]);
+    }).catch(e => { if (current) setLoadError(reason(e)); });
+    return () => { current = false; };
+  }, [attempt]);
 
   const current = typeof sel === "number" ? items?.find((s) => s.id === sel) ?? null : null;
-  useEffect(() => {
-    setDraft(current ? toInput(current) : sel === "new" ? draft : emptyInput);
-    setConfirmDel(false);
-    setPreview((p) => ({ ...p, text: "" }));
-  }, [sel, current?.updatedAt]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const dirty = sel === "new" ? !same(draft, emptyInput) : current ? !same(draft, toInput(current)) : false;
+  const dirty = !same(draft, original);
+  useUnsavedChanges(dirty);
   const matchedPreset = templates.find((t) => t.name !== "空白" && (t.skill.name === draft.name.trim() || t.name === draft.name.trim()))?.skill;
   const hasNewerPreset = !!matchedPreset && matchedPreset.instructions.trim() !== draft.instructions.trim();
-  const startNew = (t: SkillInput) => {
-    setSel("new");
-    setDraft({ ...t });
+  const canSwitch = () => !dirty || window.confirm("当前模板有未保存的修改，确定放弃并切换？");
+  const edit = (changes: Partial<SkillInput>) => {
+    setDraft({ ...draft, ...changes });
+    setConfirmDel(false);
     setMsg("");
   };
   const save = async () => {
+    if (busy || !items || (!current && sel !== "new")) return;
+    setBusy(true);
     try {
-      const saved = sel === "new" ? await skillApi.create(draft) : await skillApi.update(current!.id, draft);
-      await load(saved.id);
+      const saved = current ? await skillApi.update(current.id, draft) : await skillApi.create(draft);
+      // Save replies omit the aggregate run count, which only the list computes.
+      const next = { ...saved, runs: current?.runs ?? 0 };
+      setItems([...items.filter(s => s.id !== next.id), next].sort((a, b) => a.name.localeCompare(b.name)));
+      select(next);
       setMsg(`已保存 ${new Date().toLocaleTimeString()}`);
     } catch (e) {
-      setMsg(`保存失败：${e instanceof Error ? e.message : e}`);
+      setMsg(`保存失败 · ${reason(e)}`);
+    } finally {
+      setBusy(false);
     }
   };
   const del = async () => {
-    if (!current) return;
+    if (busy || !items || !current) return;
+    setBusy(true);
     try {
       await skillApi.remove(current.id);
-      setSel(null);
-      await load();
-      setMsg(`已删除「${current.name}」；用它跑出的结果仍保留在各公司页面`);
+      const remaining = items.filter(s => s.id !== current.id);
+      setItems(remaining);
+      select(remaining[0]);
+      setMsg(`已删除「${current.name}」，历史结果仍保留在各公司页面`);
     } catch (e) {
-      setMsg(`删除失败：${e instanceof Error ? e.message : e}`);
-    }
-  };
-  const runPreview = async () => {
-    if (!current || !preview.ticker.trim()) return;
-    setPreview((p) => ({ ...p, loading: true, text: "" }));
-    try {
-      const text = await skillApi.prompt(preview.ticker.trim().toUpperCase(), current.id);
-      setPreview((p) => ({ ...p, loading: false, text }));
-    } catch (e) {
-      setPreview((p) => ({ ...p, loading: false, text: `预览失败：${e instanceof Error ? e.message : e}` }));
+      setMsg(`删除失败 · ${reason(e)}`);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -213,7 +272,7 @@ export function SkillsPage() {
       <div className="card-head plain">
         <h1 className="ptitle">分析模板</h1>
         <span className="muted">
-          用自定义指令跑纯事实数据（不带筛选结论），结果按公司保存。
+          自定义模板保存后可按股票代码预览、复制提示词。自动分析请在个股详情页选择内置模板运行。
         </span>
       </div>
       <div className="skills-layout">
@@ -221,19 +280,20 @@ export function SkillsPage() {
           <div className="skills-new">
             <span className="small muted">新建：</span>
             {templates.map((t) => (
-              <button key={t.name} className="btn small" onClick={() => startNew(t.skill)}>{t.name}</button>
+              <button key={t.name} disabled={busy || !items} className="btn small" onClick={() => canSwitch() && select(undefined, t.skill)}>{t.name}</button>
             ))}
           </div>
-          {items == null && <p className="muted small pad">加载中…</p>}
+          {loadError ? <p className="error" role="alert">模板加载失败 · {loadError} <button className="link" onClick={() => { setLoadError(""); setAttempt(a => a + 1); }}>重试</button></p>
+            : items == null && <p className="muted small pad" role="status">加载中…</p>}
           {items?.length === 0 && sel !== "new" && <p className="muted small pad">暂无模板，点上方预设新建。</p>}
           {sel === "new" && (
-            <button className="skill-item on">
+            <div className="skill-item on">
               <b>{draft.name || "新建模板"}</b>
               <small>未保存</small>
-            </button>
+            </div>
           )}
           {items?.map((s) => (
-            <button key={s.id} className={`skill-item ${sel === s.id ? "on" : ""}`} onClick={() => setSel(s.id)}>
+            <button key={s.id} disabled={busy} className={`skill-item ${sel === s.id ? "on" : ""}`} onClick={() => sel !== s.id && canSwitch() && select(s)}>
               <b>{s.name}</b>
               <small>{s.description || "无说明"}</small>
               <small className="muted">{s.engine ? engineShort[s.engine] : "跟随默认模型"} · 已跑 {s.runs} 次</small>
@@ -242,48 +302,50 @@ export function SkillsPage() {
         </div>
 
         {(sel === "new" || current) ? (
-          <div className="card skill-edit">
+          <fieldset className="card skill-edit" disabled={busy}>
             <label className="field">
               名称
-              <input type="text" value={draft.name} maxLength={60} placeholder="例如：护城河与资本配置" onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+              <input type="text" value={draft.name} maxLength={60} placeholder="例如：护城河与资本配置" onChange={(e) => edit({ name: e.target.value })} />
             </label>
             <label className="field">
               说明（可选）
-              <input type="text" value={draft.description} maxLength={300} placeholder="一句话写清这个模板看什么" onChange={(e) => setDraft({ ...draft, description: e.target.value })} />
+              <input type="text" value={draft.description} maxLength={300} placeholder="一句话写清这个模板看什么" onChange={(e) => edit({ description: e.target.value })} />
             </label>
-            <label className="field">
+            <div className="field">
               <span className="field-row">
-                <span>分析指令</span>
+                <label htmlFor="skill-instructions">分析指令</label>
                 <span style={{ display: "inline-flex", gap: 12, alignItems: "center" }}>
                   {hasNewerPreset && (
-                    <button type="button" className="link small" onClick={() => setDraft({ ...draft, description: matchedPreset!.description, instructions: matchedPreset!.instructions })}>
-                      ↻ 载入新版预设指令
+                    <button type="button" className="link small" onClick={() => {
+                      if (matchedPreset && window.confirm("将用预设内容替换当前说明和指令，确定继续？")) edit({ description: matchedPreset.description, instructions: matchedPreset.instructions });
+                    }}>
+                      ↻ 还原预设说明和指令
                     </button>
                   )}
                   <small className="muted">置于提示词开头，系统自动在下方拼接该公司客观事实数据</small>
                 </span>
               </span>
-              <textarea className="mono" rows={16} value={draft.instructions} placeholder="写清希望 AI 站在什么视角、重点追问哪些问题…" onChange={(e) => setDraft({ ...draft, instructions: e.target.value })} />
-            </label>
+              <textarea id="skill-instructions" className="mono" rows={16} value={draft.instructions} placeholder="写清希望 AI 站在什么视角、重点追问哪些问题…" onChange={(e) => edit({ instructions: e.target.value })} />
+            </div>
             <div className="field">
               <span className="field-row">附带参考材料<small className="muted">默认只给事实；勾选项会标明仅为参考观点</small></span>
               <div className="include-row">
                 {includeKeys.map((k) => (
                   <label key={k} className="check" title={includeLabel[k].tip}>
                     <input type="checkbox" checked={draft.include.includes(k)}
-                      onChange={(e) => setDraft({ ...draft, include: e.target.checked ? [...draft.include, k] : draft.include.filter((x) => x !== k) })} />
+                      onChange={(e) => edit({ include: e.target.checked ? [...draft.include, k] : draft.include.filter((x) => x !== k) })} />
                     {includeLabel[k].label}
                   </label>
                 ))}
               </div>
             </div>
             <label className="field narrow">
-              默认模型
-              <EngineSelect value={draft.engine} onChange={(engine) => setDraft({ ...draft, engine })} status={status} allowDefault />
+              偏好模型（仅记录）
+              <EngineSelect value={draft.engine} onChange={engine => edit({ engine })} status={status} allowDefault />
             </label>
             <div className="skill-actions">
-              <button className="btn primary" disabled={!dirty || !draft.name.trim() || !draft.instructions.trim()} onClick={save}>保存</button>
-              {dirty && <button className="link small" onClick={() => (sel === "new" ? setSel(items?.[0]?.id ?? null) : setDraft(toInput(current!)))}>放弃修改</button>}
+              <button className="btn primary" disabled={(!dirty && sel !== "new") || !draft.name.trim() || !draft.instructions.trim()} onClick={save}>保存</button>
+              {(dirty || sel === "new") && <button className="link small" onClick={() => select(current ?? items?.[0])}>{sel === "new" ? "取消新建" : "放弃修改"}</button>}
               {current && (confirmDel ? (
                 <>
                   <span className="small">删除「{current.name}」？已保存的结果保留。</span>
@@ -293,23 +355,12 @@ export function SkillsPage() {
               ) : (
                 <button className="link small danger" onClick={() => setConfirmDel(true)}>删除</button>
               ))}
-              {msg && <span className="small muted">{msg}</span>}
+              {msg && <span className="small muted" role="status">{msg}</span>}
             </div>
-            {current && (
-              <details className="skill-preview">
-                <summary>预览完整提示词（指令 + 事实数据）</summary>
-                <div className="preview-row">
-                  <input type="text" placeholder="股票代码，如 PDD" value={preview.ticker} onChange={(e) => setPreview({ ...preview, ticker: e.target.value })}
-                    onKeyDown={(e) => e.key === "Enter" && runPreview()} />
-                  <button className="btn small" disabled={!preview.ticker.trim() || preview.loading} onClick={runPreview}>{preview.loading ? "生成中…" : "生成预览"}</button>
-                  {dirty && <span className="small muted">预览用已保存版本</span>}
-                </div>
-                {preview.text && <pre className="prompt-preview">{preview.text}</pre>}
-              </details>
-            )}
-          </div>
-        ) : (
-          <div className="card skill-edit empty">{msg ? <p className="small muted">{msg}</p> : <p className="muted">选左侧模板编辑，或点上方新建。</p>}</div>
+            {current && <SkillPreview key={`${current.id}-${current.updatedAt}`} skill={current} dirty={dirty} />}
+          </fieldset>
+        ) : items && (
+          <div className="card skill-edit empty">{msg ? <p className="small muted" role="status">{msg}</p> : <p className="muted">选择已有模板编辑，或从预设新建。</p>}</div>
         )}
       </div>
     </div>
@@ -321,61 +372,84 @@ export function SkillsPage() {
 export function useSkillRuns(ticker: string) {
   const [items, setItems] = useState<SkillRun[] | null>(null);
   const [pending, setPending] = useState<SkillPending[]>([]);
+  const [error, setError] = useState("");
+  const latest = useRef(0);
   const load = useCallback(async () => {
-    const r = await skillApi.runs(ticker);
-    setItems(r.items);
-    setPending(r.pending ?? []);
+    const request = ++latest.current;
+    try {
+      const r = await skillApi.runs(ticker);
+      if (request !== latest.current) return;
+      setError("");
+      setItems(r.items);
+      setPending(r.pending ?? []);
+    } catch (e) {
+      if (request === latest.current) setError(reason(e));
+    }
   }, [ticker]);
   useEffect(() => {
     setItems(null);
     setPending([]);
-    load().catch(() => setItems([]));
+    setError("");
+    load();
+    return () => { latest.current++; };
   }, [load]);
   useEffect(() => {
     if (!pending.length) return;
-    const t = setInterval(() => load().catch(() => {}), 5000);
-    return () => clearInterval(t);
+    let active = true;
+    const poll = async () => {
+      await load();
+      if (active) timer = setTimeout(poll, 5000);
+    };
+    let timer = setTimeout(poll, 5000);
+    return () => { active = false; clearTimeout(timer); };
   }, [pending.length, load]);
-  return { items, pending, load };
+  return { items, pending, load, error };
 }
 
-export function skillLine(sr: ReturnType<typeof useSkillRuns>) {
-  const ok = (sr.items ?? []).filter((x) => !x.error);
-  const last = ok[0];
-  return {
-    summary: sr.pending.length
-      ? `${sr.pending.length} 个模板${sr.pending.some((p) => p.active) ? "运行中" : "排队中"}`
-      : last
-        ? `最近：${last.skillName} · ${engineShort[last.engine]} · ${when(last.at)}`
-        : "用自定义模板跑纯事实数据",
-    tag: sr.pending.length ? "运行中" : ok.length ? `${ok.length} 条结果` : "",
-  };
+export function skillAvailability(skill: Skill | null, hasL4: boolean, engine: EngineName, status: AIStatus | null, pending: SkillPending[]) {
+  const needsL4 = !!skill && (skill.requiresL4 || skill.templateId === "thesis_drift") && !hasL4;
+  const duplicate = pending.some(p => p.skillId === skill?.id && p.engine === engine);
+  const selected = status?.engines?.find(e => e.name === engine);
+  const message = needsL4 ? "请先保存 L4 研究结论与证伪红线" : duplicate ? "该模板已在所选模型上排队或运行"
+    : !status ? "" : !status.engines?.length ? noEngineList
+    : !selected?.available ? `${engineShort[engine]} 未找到命令，请选择其他模型` : "";
+  return { canCopy: !!skill && !needsL4, canRun: !!skill && !!selected?.available && !message, message };
 }
 
-export function SkillPanel({ ticker, sr }: { ticker: string; sr: ReturnType<typeof useSkillRuns> }) {
+export function SkillPanel({ ticker, sr, filingHash, snapshotId, hasL4 }: { hasL4?: boolean; filingHash?: string; snapshotId?: string; ticker: string; sr: ReturnType<typeof useSkillRuns> }) {
   const [skills, setSkills] = useState<Skill[] | null>(null);
   const [pick, setPick] = useState<number | null>(null);
   const [engine, setEngine] = useState<EngineName | "">("");
   const [msg, setMsg] = useState("");
   const [del, setDel] = useState<number | null>(null);
-  const status = useEngines();
+  const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const { status, notice, retry } = useEngineStatus();
   useEffect(() => {
-    skillApi.list().then((r) => {
+    let current = true;
+    skillApi.list(true).then((r) => {
+      if (!current) return;
       setSkills(r.items);
       setPick((p) => p ?? r.items[0]?.id ?? null);
-    }).catch(() => setSkills([]));
-  }, []);
+    }).catch(e => { if (current) setLoadError(reason(e)); });
+    return () => { current = false; };
+  }, [attempt]);
   const sk = skills?.find((s) => s.id === pick) ?? null;
   const defaultEngine = sk?.engine || status?.settings.engine || "codex";
+  const { canRun, canCopy, message } = skillAvailability(sk, !!hasL4, engine || defaultEngine, status, sr.pending);
 
   const run = async () => {
-    if (!sk) return;
+    if (!sk || busy || !canRun) return;
+    setBusy(true);
     setMsg("");
     try {
-      await skillApi.run(ticker, sk.id, engine || undefined);
+      await skillApi.run(ticker, sk.id, engine || defaultEngine);
       await sr.load();
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : String(e));
+      setMsg(`提交失败 · ${reason(e)}`);
+    } finally {
+      setBusy(false);
     }
   };
   const copy = async (id?: number) => {
@@ -388,32 +462,50 @@ export function SkillPanel({ ticker, sr }: { ticker: string; sr: ReturnType<type
     }
   };
   const remove = async (id: number) => {
-    await skillApi.removeRun(id);
-    setDel(null);
-    await sr.load();
+    if (busy) return;
+    setBusy(true);
+    setMsg("");
+    try {
+      await skillApi.removeRun(id);
+      setDel(null);
+      await sr.load();
+    } catch (e) {
+      setMsg(`删除失败 · ${reason(e)}`);
+    } finally {
+      setBusy(false);
+    }
   };
+  const cur = { filingHash, snapshotId };
+  const firstCurrent = sr.items?.find(r => r.skillId === pick && sameFiling(r, cur))?.id;
 
   return (
     <div className="card skillpanel">
       <div className="card-head">
         <strong>分析模板</strong>
-        <span>纯事实数据，不带系统立场 · <a href="#/skills">管理模板</a></span>
+        <span>运行内置分析 · <a href="#/skills">管理自定义模板</a></span>
       </div>
-      {skills?.length === 0 ? (
-        <p className="pad muted">暂无模板。<a href="#/skills">去新建</a> 后即可在此运行。</p>
+      {loadError ? <p className="error" role="alert">内置模板加载失败 · {loadError} <button className="link" onClick={() => { setLoadError(""); setAttempt(a => a + 1); }}>重试</button></p>
+      : !skills ? <p className="pad muted" role="status">加载内置模板…</p>
+      : skills.length === 0 ? (
+        <p className="pad muted">没有可运行的内置模板。</p>
       ) : (
         <div className="skill-run-bar">
           <select value={pick ?? ""} onChange={(e) => setPick(Number(e.target.value))} aria-label="选择分析模板">
-            {skills?.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            {["买前深度研判","持仓与跟踪"].map((group,i)=><optgroup key={group} label={group}>{skills?.filter(s=>i===0?(s.category?s.category==="research":s.id>=-3):(s.category?s.category==="tracking":s.id<-3)).map(s=><option key={s.id} value={s.id}>{s.name}{s.blindPrice||s.templateId==="business_quality"?" · 盲价":""}</option>)}</optgroup>)}
           </select>
           <EngineSelect value={engine} onChange={setEngine} status={status} allowDefault defaultLabel={`默认（${engineShort[defaultEngine as EngineName]}）`} />
-          <button className="btn primary small" disabled={!sk} onClick={run}>运行</button>
-          <button className="btn small" disabled={!sk} onClick={() => copy(sk?.id)} title="复制模板指令和事实数据">复制提示词</button>
+          <button className="btn primary small" title={message || undefined} disabled={busy || !canRun} onClick={run}>运行</button>
+          <button className="btn small" disabled={!canCopy} onClick={() => copy(sk?.id)} title="复制模板指令和事实数据">复制提示词</button>
           <button className="link small" onClick={() => copy()} title="只复制该公司事实数据">仅复制数据</button>
-          {msg && <span className="small muted">{msg}</span>}
+          {notice}
+          {message && <span className="small muted">{message}</span>}
+          {status && !status.engines?.some(e => e.available && e.name === (engine || defaultEngine)) &&
+            <button className="link small" onClick={retry}>重新检查引擎</button>}
         </div>
       )}
+      {msg && <p className="pad small muted" role="status">{msg}</p>}
       {sk?.description && <p className="pad small muted skill-desc">{sk.description}</p>}
+      {sr.error && <p className="error" role="alert">运行记录加载失败 · {sr.error} <button className="link" onClick={sr.load}>重试</button></p>}
       {sr.pending.length > 0 && (
         <div className="pad ai-running">
           {sr.pending.map((p, i) => (
@@ -424,18 +516,27 @@ export function SkillPanel({ ticker, sr }: { ticker: string; sr: ReturnType<type
         </div>
       )}
       <div className="skill-results">
-        {sr.items?.map((x, i) => (
-          <details key={x.id} className={`skill-result ${x.error ? "failed" : ""}`} open={i === 0}>
+        {sr.items?.map((x) => {
+          const isCurrent = sameFiling(x, cur);
+          return (
+          <details key={x.id} className={`skill-result ${x.error ? "failed" : ""}`} open={x.id === firstCurrent && isCurrent}>
             <summary>
-              <b>{x.skillName}</b>
+              <b>{x.skillName}</b>{x.skillId>0 && <small>旧版模板</small>}<small>{isCurrent ? "当前财报" : "历史财报"} · {x.basis || "期间未记录"}</small>
               <span className="muted small">
-                {engineShort[x.engine]}{x.model ? ` ${x.model}` : ""} · {when(x.at)} · 当时股价 ${x.price.toFixed(2)} · 用时 {(x.durationMs / 60000).toFixed(1)} 分钟
+                {engineShort[x.engine]}{x.model ? ` ${x.model}` : ""} · {when(x.at)} · {x.price > 0 ? `当时股价 $${x.price.toFixed(2)}` : "当时行情未记录"} · 用时 {(x.durationMs / 60000).toFixed(1)} 分钟
               </span>
               {x.error && <span className="chip internal">失败</span>}
             </summary>
             {x.error ? <p className="error small">{x.error}</p> : <Markdown text={x.output} />}
             <div className="skill-result-foot">
-              {!x.error && <button className="link small" onClick={() => navigator.clipboard.writeText(x.output)}>复制结果</button>}
+              {!x.error && <button className="link small" onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(x.output);
+                  setMsg("已复制分析结果");
+                } catch {
+                  setMsg("无法访问剪贴板，请手动选择分析结果复制");
+                }
+              }}>复制结果</button>}
               <details className="inline">
                 <summary className="link small">当时指令{x.include?.length ? ` · 附带 ${x.include.map((k) => includeLabel[k]?.label ?? k).join("、")}` : " · 纯事实"}</summary>
                 <pre className="prompt-preview">{x.instructions}</pre>
@@ -443,7 +544,7 @@ export function SkillPanel({ ticker, sr }: { ticker: string; sr: ReturnType<type
               {del === x.id ? (
                 <>
                   <span className="small">删除这条结果？</span>
-                  <button className="btn small danger" onClick={() => remove(x.id)}>确认删除</button>
+                  <button className="btn small danger" disabled={busy} onClick={() => remove(x.id)}>确认删除</button>
                   <button className="link small" onClick={() => setDel(null)}>取消</button>
                 </>
               ) : (
@@ -451,8 +552,9 @@ export function SkillPanel({ ticker, sr }: { ticker: string; sr: ReturnType<type
               )}
             </div>
           </details>
-        ))}
-        {sr.items?.length === 0 && skills && skills.length > 0 && !sr.pending.length && <p className="pad small muted">暂无运行记录。</p>}
+          );
+        })}
+        {!sr.error && sr.items?.length === 0 && skills && skills.length > 0 && !sr.pending.length && <p className="pad small muted">暂无运行记录。</p>}
       </div>
     </div>
   );

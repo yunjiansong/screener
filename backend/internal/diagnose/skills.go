@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"stockscreener/internal/store"
+	"stockscreener/internal/trend"
+	"stockscreener/internal/yahoo"
 )
 
 // Skills replace the built-in analysis: the person's own instructions over the company's
@@ -31,6 +33,37 @@ func (r *Runner) SkillPrompt(ctx context.Context, cik int, sk *store.Skill) (str
 	in, err := r.gather(ctx, cik)
 	if err != nil {
 		return "", nil, err
+	}
+	if sk.Template != "" {
+		spec, ok := SpecByID(sk.Template)
+		if !ok || spec.BuildView == nil {
+			return "", nil, fmt.Errorf("未知模板 %s", sk.Template)
+		}
+		in.asof = time.Now().Format(time.DateOnly)
+		if sk.Template == "price_anomaly" {
+			if d, err := r.yahoo.CachedDailyHistory(in.e.Ticker); err == nil {
+				in.daily, _ = trend.SettledDaily(d.Bars, time.Now())
+				in.peerBars = map[string][]yahoo.Bar{}
+				leaders, _ := in.peers["市值最大的同行"].([]map[string]any)
+				for _, p := range leaders {
+					t, _ := p["代码"].(string)
+					if t != "" {
+						if peer, err := r.yahoo.CachedDailyHistory(t); err == nil {
+							in.peerBars[t], _ = trend.SettledDaily(peer.Bars, time.Now())
+						}
+					}
+				}
+			}
+		}
+		view, err := spec.BuildView(in)
+		if err != nil {
+			return "", nil, err
+		}
+		body, err := json.Marshal(view)
+		if err != nil {
+			return "", nil, err
+		}
+		return GLOBAL_ANALYST_DISCIPLINE + "\n" + sk.Instructions + "\n输入数据中金额为报告币种原始值、比例为小数（如 0.25 = 25%）；输出时比率一律写百分比（保留 1 位小数），比率变动写百分点，大额金额换算为亿/百万等易读单位。\n" + string(body), in, nil
 	}
 	return buildSkillPrompt(r, sk, in, time.Now()), in, nil
 }
@@ -74,15 +107,22 @@ func buildSkillPrompt(r *Runner, sk *store.Skill, in *inputs, now time.Time) str
 // default engine, else the AI settings' engine.
 func (r *Runner) EnqueueSkill(cik int, ticker string, skillID int64, engine string) bool {
 	if !validEngine(engine) {
-		if sk, err := r.st.Skill(skillID); err == nil && validEngine(sk.Engine) {
+		if sk, err := ResolveSkill(r.st, skillID); err == nil && validEngine(sk.Engine) {
 			engine = sk.Engine
 		}
 	}
-	return r.enqueue(job{CIK: cik, Ticker: strings.ToUpper(ticker), Kind: "skill", Trigger: "manual", Engine: engine, SkillID: skillID})
+	return r.enqueue(store.AIJob{
+		CIK:     cik,
+		Ticker:  strings.ToUpper(ticker),
+		Kind:    "skill",
+		SkillID: skillID,
+		Trigger: "manual",
+		Engine:  engine,
+	})
 }
 
-func (r *Runner) runSkill(ctx context.Context, j job, o runOpts) error {
-	sk, err := r.st.Skill(j.SkillID)
+func (r *Runner) runSkill(ctx context.Context, j store.AIJob, o runOpts) error {
+	sk, err := ResolveSkill(r.st, j.SkillID)
 	if err != nil {
 		return fmt.Errorf("skill %d：%w", j.SkillID, err)
 	}
@@ -94,9 +134,13 @@ func (r *Runner) runSkill(ctx context.Context, j job, o runOpts) error {
 		if err != nil {
 			return err
 		}
+		x.FilingHash = in.e.FilingHash
+		x.SnapshotID = in.e.SnapshotID
+		x.Basis = in.e.Latest().End
 		if v := in.e.Valuation; v != nil {
-			x.Basis, x.Price = v.Basis, v.Price
+			x.Basis = v.Basis
 		}
+		x.Price = in.e.CurrentPrice()
 		if in.live != nil {
 			x.Price = in.live.Price
 		}

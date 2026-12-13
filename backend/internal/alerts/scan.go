@@ -144,17 +144,14 @@ func (s *Scanner) check(ctx context.Context, set Settings, runID int64, w store.
 		snap.DayChange = ptr(snap.Price/prev - 1)
 	}
 	if v := e.Valuation; v != nil && v.Price > 0 {
-		var history []float64
-		for i, p := range v.Series {
-			if p.Multiple != nil && i < len(v.Series)-1 {
-				history = append(history, *p.Multiple)
-			}
-		}
 		snap.MarketCap, snap.Multiple, snap.FCFYield, snap.Percentile, snap.Upside, snap.Drawdown =
-			rePrice(snap.Price, v.Price, v.MarketCapUSD, v.NormFCFUSD, v.High5y, s.cfg.Convexity.MaxTargetMultiple, v.Median, history)
+			rePrice(snap.Price, v, s.cfg.Convexity.MaxTargetMultiple)
 		snap.High5y = math.Max(v.High5y, snap.Price)
 	}
 
+	if e.Stage < 1 || !e.HasSnapshot() {
+		snap.Upside = nil
+	}
 	conds := levelConditions(rules, snap)
 	if on(rules.StageDrop) {
 		conds = append(conds, Condition{Key: "stage_drop", Label: "跌出筛选层", Active: e.Stage < w.BaseStage,
@@ -172,6 +169,9 @@ func (s *Scanner) check(ctx context.Context, set Settings, runID int64, w store.
 			hits[fmt.Sprintf("%s%s%g", h.Rule.Metric, h.Rule.Op, h.Rule.Value)] = h
 		}
 		for _, fr := range j.FalsifyRules {
+			if _, known := m[fr.Metric]; !known {
+				continue
+			}
 			k := fmt.Sprintf("%s%s%g", fr.Metric, fr.Op, fr.Value)
 			h, hit := hits[k]
 			conds = append(conds, Condition{Key: "falsify:" + k, Label: "证伪条件触发", Active: hit,
@@ -222,6 +222,7 @@ func (s *Scanner) check(ctx context.Context, set Settings, runID int64, w store.
 		}
 	}
 	_ = s.st.SetSnapshot(w.CIK, snap)
+	_ = s.st.UpsertCompanyMarketQuote(w.CIK, w.Ticker, snap.Price, snap.MarketCap, snap.AsOf, "alerts")
 	return item, nil
 }
 

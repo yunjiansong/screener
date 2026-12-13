@@ -24,16 +24,17 @@ function Spark({ m }: { m: Metric }) {
   const lo = Math.min(...pts.map((p) => p.v)), hi = Math.max(...pts.map((p) => p.v));
   const x = (i: number) => P + (i / Math.max(1, n - 1)) * (W - 2 * P);
   const y = (v: number) => (hi === lo ? H / 2 : P + (1 - (v - lo) / (hi - lo)) * (H - 2 * P));
-  const d = pts.map((p, k) => `${k ? "L" : "M"}${x(p.i).toFixed(1)},${y(p.v).toFixed(1)}`).join("");
+  const d = pts.map((p, k) => `${k && pts[k - 1].i === p.i - 1 ? "L" : "M"}${x(p.i).toFixed(1)},${y(p.v).toFixed(1)}`).join("");
   const last = pts[pts.length - 1];
   return (
     <svg className="spark" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${m.name} 走势`}>
       <path d={d} />
-      {pts.map((p) => (
-        <circle key={p.i} cx={x(p.i)} cy={y(p.v)} r={p === last ? 2.6 : 6} className={p === last ? "last" : "hit"}>
+      {pts.map((p, k) => {
+        const visible = p === last || (pts[k - 1]?.i !== p.i - 1 && pts[k + 1]?.i !== p.i + 1);
+        return <circle key={p.i} cx={x(p.i)} cy={y(p.v)} r={visible ? 2.6 : 6} className={visible ? "last" : "hit"}>
           <title>{`${p.ttm ? "TTM " : ""}${p.end.slice(0, 7)}：${fmt(m, p.v)}`}</title>
-        </circle>
-      ))}
+        </circle>;
+      })}
     </svg>
   );
 }
@@ -42,12 +43,12 @@ const zoneLabel = { safe: "安全区", grey: "灰色区", distress: "困境区" 
 
 export function ProMetrics({ a }: { a?: Analysis }) {
   if (!a) return null;
-  const roic = a.groups.flatMap((g) => g.metrics).find((m) => m.name === "ROIC");
+  const roic = a.groups.flatMap((g) => g.metrics).find((m) => m.key === "roic" || (!m.key && m.name === "ROIC"));
   return (
     <div className="card">
       <div className="card-head">
         <strong>深度财务体检</strong>
-        <span>近 6 个财年 + 最新滚动 12 个月走势 · 悬停折线可看历年数值</span>
+        <span>Piotroski F / Altman Z / ROIC 综合体检</span>
       </div>
       <div className="scores">
         {a.fscore && (
@@ -68,15 +69,15 @@ export function ProMetrics({ a }: { a?: Analysis }) {
         )}
         {roic && <div className="score"><span>ROIC（投入资本回报率）</span><b className={roic.tone}>{fmt(roic, roic.value)}</b><small>{roic.asOf} · {roic.note}</small></div>}
       </div>
-      <details className="metric-details"><summary>全部专业指标与历史走势</summary><div className="mgroups">
+      <details className="metric-details"><summary>全部专业指标与历史走势</summary><p className="small muted mgroups-note">近 6 个财年 + 最新滚动 12 个月走势 · 悬停折线可看历年数值</p><div className="mgroups">
         {a.groups.map((g) => {
-          const shareholder = g.title === "股东回报与稀释";
+          const shareholder = g.key === "shareholder_return" || (!g.key && g.title === "股东回报与稀释");
           const legacy = shareholder && g.metrics.some((m) => m.name === "回购 / 股权激励");
           return (
-            <div key={g.title} className="mgroup">
+            <div key={g.key || g.title} className="mgroup">
               <h4>{g.title}</h4>
               {legacy && <p className="small muted">这份结果使用旧口径。点击「更新最新数据」刷新财报后可查看毛现金分配、净现金分配和股数变化。</p>}
-              {shareholder && !legacy && <p className="small muted">{g.metrics[0]?.asOf} · 未知表示本期缺少可比股数、现金流项目或可靠市值。</p>}
+              {shareholder && !legacy && <p className="small muted">{g.asOf || g.metrics[0]?.asOf} · 未知表示本期缺少可比股数、现金流项目或可靠市值。</p>}
               {!legacy && g.metrics.map((m) => (
                 <div key={m.name} className="mrow" title={m.note}>
                   <span className="mname">{m.name}</span>
@@ -85,7 +86,7 @@ export function ProMetrics({ a }: { a?: Analysis }) {
                     {m.tone === "bad" ? "✕ " : m.tone === "warn" ? "! " : ""}
                     {shareholder && m.value == null ? "未知" : fmt(m, m.value)}
                   </span>
-                  <small className="mnote">{m.note}{m.asOf && !m.asOf.startsWith("TTM") && m.series && m.series.some((p) => p.ttm) ? `（最新值来自 ${m.asOf}，季报未披露该项）` : ""}</small>
+                  <small className="mnote">{m.note}{m.asOf && !m.asOf.startsWith("TTM") && !m.note.includes(m.asOf) && m.series && m.series.some((p) => p.ttm) ? `（最新值来自 ${m.asOf}，季报未披露该项）` : ""}</small>
                 </div>
               ))}
             </div>
@@ -106,7 +107,7 @@ export function heat(r: number | null) {
 }
 
 export function AttentionChart({ s }: { s: AttentionSeries }) {
-  const days = s.days;
+  const days = s.days ?? [];
   const cut = days.length ? new Date(new Date(days[days.length - 1].date).getTime() - 30 * 864e5).toISOString().slice(0, 10) : "";
   const from = Math.max(0, days.findIndex((d) => d.date > cut));
   const h = heat(s.ratio);
@@ -127,6 +128,7 @@ export function AttentionChart({ s }: { s: AttentionSeries }) {
         height={170}
         width={360}
         xTicks="months"
+        dayTooltip
         shadeFrom={from}
         refLines={s.base > 0 ? [{ value: s.base, label: "此前均值" }] : []}
       />

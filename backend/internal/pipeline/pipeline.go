@@ -4,14 +4,16 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"sync"
 	"time"
 
 	"stockscreener/internal/config"
 	"stockscreener/internal/fetch"
+	"stockscreener/internal/gateway"
 	"stockscreener/internal/model"
 	"stockscreener/internal/screen"
 	"stockscreener/internal/sec"
@@ -29,8 +31,20 @@ type Funnel struct {
 	Seconds          float64 `json:"seconds"`
 }
 
-// Run executes the screen and stores it; report receives human-readable progress.
+// Run executes the screen using a fresh Gateway; prefer RunWith inside long-lived servers.
 func Run(ctx context.Context, cfg config.Config, st *store.Store, report func(string)) (*Funnel, error) {
+	effective, _, err := st.ScreenConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return RunWith(ctx, effective, st, gateway.New(effective), report)
+}
+
+// RunWith executes the screen with a shared Gateway and stores the results; report receives progress.
+func RunWith(ctx context.Context, cfg config.Config, st *store.Store, gw *gateway.Gateway, report func(string)) (*Funnel, error) {
+	if gw == nil {
+		gw = gateway.New(cfg)
+	}
 	started := time.Now()
 	runID, err := st.StartRun(cfg)
 	if err != nil {
@@ -47,7 +61,37 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, report func(st
 	if err != nil {
 		return nil, err
 	}
-	funnel, evals, err := run(ctx, cfg, extra, say)
+	prior, err := st.YahooTTMFacts()
+	if err != nil {
+		_ = st.FinishRun(runID, err, nil)
+		return nil, err
+	}
+	if len(prior) == 0 {
+		if previous, perr := st.LatestDoneRun(); perr == nil && previous != nil {
+			err = st.EachDetail(previous.ID, 0, func(raw []byte) {
+				var e struct {
+					CIK int
+					TTM []model.Year
+				}
+				if json.Unmarshal(raw, &e) == nil && len(e.TTM) > 0 {
+					y := e.TTM[len(e.TTM)-1]
+					if y.Source == "yahoo" {
+						prior[e.CIK] = y
+					}
+				}
+			})
+		}
+		if err != nil {
+			_ = st.FinishRun(runID, err, nil)
+			return nil, err
+		}
+	}
+	ledger, err := st.SixKOverrides()
+	if err != nil {
+		_ = st.FinishRun(runID, err, nil)
+		return nil, err
+	}
+	funnel, evals, err := run(ctx, cfg, gw, extra, prior, say, ledger)
 	if err == nil {
 		funnel.Seconds = time.Since(started).Seconds()
 		say("保存 %d 条结果", len(evals))
@@ -61,10 +105,9 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, report func(st
 
 // extra: companies to fetch market data (and Yahoo quarterly figures) for even when they
 // fail L1 – the ones someone pulled the latest quarters for on the detail page.
-func run(ctx context.Context, cfg config.Config, extra map[int]bool, say func(string, ...any)) (*Funnel, []*screen.Evaluation, error) {
-	cache := filepath.Join(cfg.DataDir, "cache")
-	secClient := fetch.New(cfg.SECUserAgent, cache, 8)
-	yc := yahoo.New(fetch.New("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36", cache, 5))
+func run(ctx context.Context, cfg config.Config, gw *gateway.Gateway, extra map[int]bool, prior map[int]model.Year, say func(string, ...any), ledger map[string][]model.QuarterOverride) (*Funnel, []*screen.Evaluation, error) {
+	secClient := gw.SEC
+	yc := gw.Yahoo
 	f := &Funnel{}
 
 	say("读取 SEC 上市公司列表")
@@ -97,13 +140,13 @@ func run(ctx context.Context, cfg config.Config, extra map[int]bool, say func(st
 		}
 		e := screen.Evaluate(c, nil, cfg, now)
 		evals = append(evals, e)
-		if e.Stage >= 1 || slices.Contains(cfg.AlwaysInclude, c.Ticker) || extra[c.CIK] {
+		if _, hadQuarter := prior[c.CIK]; hadQuarter || len(ledger[c.Ticker]) > 0 || e.Stage >= 1 || slices.Contains(cfg.AlwaysInclude, c.Ticker) || extra[c.CIK] {
 			selected = append(selected, c)
 		}
 	}
 	f.WithFundamentals = len(evals)
 
-	fx, err := loadFX(ctx, yc, selected, chartAge)
+	fx, err := loadFXWithReference(ctx, yc, selected, chartAge, gw.ECBReferenceRates)
 	if err != nil {
 		return f, nil, err
 	}
@@ -117,13 +160,28 @@ func run(ctx context.Context, cfg config.Config, extra map[int]bool, say func(st
 	for range 6 {
 		wg.Go(func() {
 			for c := range jobs {
+				var incompleteEnd string
 				// Foreign filers: latest TTM from Yahoo quarterly figures when SEC has only annual data.
 				if len(c.TTM) == 0 && c.Years[len(c.Years)-1].End < now.AddDate(0, 0, -100).Format(time.DateOnly) {
-					if y, err := yahooTTM(ctx, yc, c, 3*24*time.Hour); err == nil {
-						c.TTM = []model.Year{*y}
+					if y, err := yahooTTM(ctx, yc, secClient, c, 3*24*time.Hour, append(slices.Clone(prior[c.CIK].Overrides), ledger[c.Ticker]...)...); err == nil {
+						if old, ok := prior[c.CIK]; ok {
+							guardPeriod(y, old)
+						}
+						if y.DataIssue == "" {
+							c.TTM = []model.Year{*y}
+						} else {
+							incompleteEnd = y.End
+						}
+					} else if old, ok := prior[c.CIK]; ok && old.End > c.Latest().End && old.DataIssue == "" {
+						c.TTM = []model.Year{old}
 					}
 				}
-				e := screen.Evaluate(c, market(ctx, yc, c, fx, chartAge), cfg, now)
+				m := market(ctx, gw, c, fx, chartAge)
+				if incompleteEnd != "" {
+					m.Errors = append(m.Errors, annualFallback(incompleteEnd, c.Latest().End))
+				}
+				supplementAnnual(ctx, secClient, c, m, false)
+				e := screen.Evaluate(c, m, cfg, now)
 				mu.Lock()
 				byCIK[c.CIK] = e
 				done++
@@ -169,41 +227,113 @@ func run(ctx context.Context, cfg config.Config, extra map[int]bool, say func(st
 // chartAge is how old a cached monthly chart may be during a screen.
 const chartAge = 20 * time.Hour
 
-func market(ctx context.Context, yc *yahoo.Client, c *model.Company, fx map[string]*yahoo.Chart, maxAge time.Duration) *screen.Market {
+func market(ctx context.Context, gw *gateway.Gateway, c *model.Company, fx map[string]*fxRate, maxAge time.Duration) *screen.Market {
+	yc := gw.Yahoo
 	m := &screen.Market{}
-	if ch := fx[c.Currency]; ch != nil {
-		m.FX, m.FXSpot = ch.Bars, ch.Price
+	if rate := fx[c.Currency]; rate != nil {
+		m.FX, m.FXSpot = rate.Bars, rate.Price
+		if rate.note != "" {
+			m.Errors = append(m.Errors, rate.note)
+		}
 	}
-	var err error
-	if m.Chart, err = yc.MonthlyChartFresh(ctx, c.Ticker, maxAge); err != nil {
-		m.Errors = append(m.Errors, "行情: "+err.Error())
+	ch, err := yc.MonthlyChartFresh(ctx, c.Ticker, maxAge)
+	if err == nil && (ch == nil || ch.Price <= 0) {
+		err = fmt.Errorf("Yahoo 未返回有效价格")
 	}
-	if m.MarketCaps, err = yc.MarketCapHistory(ctx, c.Ticker); err != nil {
-		m.Errors = append(m.Errors, "市值: "+err.Error())
+	m.Chart = ch
+	limited := errors.Is(err, fetch.ErrRateLimited)
+	fallback := err != nil && ctx.Err() == nil
+	if fallback {
+		var note string
+		m.Chart, note, err = nasdaqChart(ctx, gw, c.Ticker, maxAge, nil)
+		if err != nil {
+			m.Errors = append(m.Errors, "Yahoo 行情更新失败，Nasdaq 备用报价不可用："+err.Error()+"。"+note)
+		} else {
+			m.Errors = append(m.Errors, "Yahoo 行情更新失败，"+note)
+		}
 	}
-	if m.Profile, err = yc.Profile(ctx, c.Ticker); err != nil {
-		m.Errors = append(m.Errors, "行业: "+err.Error())
+	if !limited {
+		m.MarketCaps, err = yc.MarketCapHistory(ctx, c.Ticker)
+		limited = errors.Is(err, fetch.ErrRateLimited)
+	}
+	if limited || err != nil {
+		if m.MarketCaps, err = yc.CachedMarketCaps(c.Ticker); err == nil {
+			m.Errors = append(m.Errors, "Yahoo 市值未更新，沿用本地历史市值。")
+		} else {
+			m.Errors = append(m.Errors, "Yahoo 市值未更新，本地没有可用的历史市值。")
+		}
+	}
+	if fallback {
+		checkCapAnchor(m)
+	}
+	if !limited {
+		m.Profile, err = yc.Profile(ctx, c.Ticker)
+	}
+	if limited || err != nil {
+		if m.Profile, err = yc.CachedProfile(c.Ticker); err == nil {
+			m.Errors = append(m.Errors, "Yahoo 行业资料未更新，沿用本地缓存。")
+		} else {
+			m.Errors = append(m.Errors, "Yahoo 行业资料未更新，本地没有可用的行业缓存。")
+		}
 	}
 	return m
 }
 
-// loadFX fetches monthly "units per USD" history and the latest rate for every non-USD
-// reporting currency.
-func loadFX(ctx context.Context, yc *yahoo.Client, companies []*model.Company, maxAge time.Duration) (map[string]*yahoo.Chart, error) {
-	out := map[string]*yahoo.Chart{}
+type fxRate struct {
+	yahoo.Chart
+	note string
+}
+
+func loadFX(ctx context.Context, yc *yahoo.Client, companies []*model.Company, maxAge time.Duration) (map[string]*fxRate, error) {
+	return loadFXWithReference(ctx, yc, companies, maxAge, nil)
+}
+
+// A full run can use one dated ECB table for missing spot quotes. Fiscal-period
+// conversions still use only the original monthly Yahoo observations.
+func loadFXWithReference(ctx context.Context, yc *yahoo.Client, companies []*model.Company, maxAge time.Duration,
+	reference func(context.Context) (*gateway.ECBRates, error)) (map[string]*fxRate, error) {
+	out := map[string]*fxRate{}
+	fullRun := reference != nil
+	var ecb *gateway.ECBRates
 	for _, c := range companies {
 		if c.Currency == "USD" || out[c.Currency] != nil {
 			continue
 		}
-		ch, err := yc.MonthlyChartFresh(ctx, c.Currency+"=X", maxAge)
+		symbol := c.Currency + "=X"
+		ch, err := yc.MonthlyChartFresh(ctx, symbol, maxAge)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			out[c.Currency] = &yahoo.Chart{} // valuation will report the missing rate
+			ch, _ = yc.CachedMonthlyChart(symbol)
+		}
+		rate := &fxRate{}
+		out[c.Currency] = rate
+		if ch != nil {
+			rate.Chart = *ch
+		}
+		if !fullRun || (err == nil && rate.Price > 0 && rate.PriceDate != "") {
 			continue
 		}
-		out[c.Currency] = ch
+		if reference != nil {
+			ecb, _ = reference(ctx)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			reference = nil // one table per run, including unsuccessful requests
+		}
+		if ecb != nil && ecb.PerUSD[c.Currency] > 0 && (rate.Price <= 0 || (rate.PriceDate != "" && ecb.Date > rate.PriceDate)) {
+			rate.Price, rate.PriceDate = ecb.PerUSD[c.Currency], ecb.Date
+			rate.note = fmt.Sprintf("%s 即期汇率采用 ECB %s 参考价。", c.Currency, ecb.Date)
+		} else if rate.Price > 0 {
+			date := rate.PriceDate
+			if date == "" {
+				date = "交易日未知"
+			}
+			rate.note = fmt.Sprintf("%s 即期汇率未更新，沿用 Yahoo 缓存（%s）。", c.Currency, date)
+		} else {
+			rate.note = c.Currency + " 缺少可用的即期汇率。"
+		}
 	}
 	return out, nil
 }

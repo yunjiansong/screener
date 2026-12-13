@@ -1,4 +1,4 @@
-// Package fetch is a small rate-limited HTTP client with an on-disk cache.
+// Package fetch is a rate-limited HTTP client with an atomic on-disk cache and in-flight request deduplication.
 package fetch
 
 import (
@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"time"
 )
 
@@ -18,21 +20,47 @@ var (
 	ErrRateLimited = errors.New("429 Too Many Requests")
 )
 
+type inflightCall struct {
+	done chan struct{}
+	body []byte
+	err  error
+}
+
+type sharedState struct {
+	interval time.Duration
+
+	rateMu   sync.Mutex
+	nextSlot time.Time
+	cooldown map[string]time.Time
+
+	flightMu sync.Mutex
+	inflight map[string]*inflightCall
+}
+
 type Client struct {
 	hc          *http.Client
 	ua          string
 	cacheDir    string
-	tokens      <-chan time.Time
 	maxAttempts int
+	state       *sharedState
 }
 
+// New creates an HTTP client paced to requestsPerSecond without leaking background tickers.
 func New(userAgent, cacheDir string, requestsPerSecond float64) *Client {
+	var interval time.Duration
+	if requestsPerSecond > 0 {
+		interval = time.Duration(float64(time.Second) / requestsPerSecond)
+	}
 	return &Client{
 		hc:          &http.Client{Timeout: 60 * time.Second},
 		ua:          userAgent,
 		cacheDir:    cacheDir,
-		tokens:      time.NewTicker(time.Duration(float64(time.Second) / requestsPerSecond)).C,
 		maxAttempts: 4,
+		state: &sharedState{
+			interval: interval,
+			cooldown: make(map[string]time.Time),
+			inflight: map[string]*inflightCall{},
+		},
 	}
 }
 
@@ -43,6 +71,21 @@ func (c *Client) MaxAttempts(n int) *Client {
 	}
 	c.maxAttempts = n
 	return c
+}
+
+// WithMaxAttempts returns a view sharing the same rate limiter, HTTP transport and in-flight
+// deduplication, with a different retry count for interactive calls.
+func (c *Client) WithMaxAttempts(n int) *Client {
+	if n < 1 {
+		n = 1
+	}
+	return &Client{
+		hc:          c.hc,
+		ua:          c.ua,
+		cacheDir:    c.cacheDir,
+		maxAttempts: n,
+		state:       c.state,
+	}
 }
 
 // GetCached returns the cached body for key regardless of age, if present on disk.
@@ -67,14 +110,62 @@ func (c *Client) Get(ctx context.Context, url, key string, maxAge time.Duration)
 }
 
 // GetWith is Get with extra request headers (e.g. Accept for unofficial JSON APIs).
+// Concurrent cache misses for the same key share one upstream request.
 func (c *Client) GetWith(ctx context.Context, url, key string, maxAge time.Duration, extra http.Header) ([]byte, error) {
+	return c.get(ctx, url, key, maxAge, extra, nil)
+}
+
+// GetValidated only writes successful responses accepted by validate. A fresh
+// cache entry written before validation was introduced must also pass the check.
+func (c *Client) GetValidated(ctx context.Context, url, key string, maxAge time.Duration, validate func([]byte) error) ([]byte, error) {
+	return c.get(ctx, url, key, maxAge, nil, validate)
+}
+
+func (c *Client) get(ctx context.Context, url, key string, maxAge time.Duration, extra http.Header, validate func([]byte) error) ([]byte, error) {
 	path := filepath.Join(c.cacheDir, key)
 	if fresh(path, maxAge) {
-		return os.ReadFile(path)
+		body, err := os.ReadFile(path)
+		if err != nil || validate == nil || validate(body) == nil {
+			return body, err
+		}
 	}
 	if fresh(path+".404", maxAge) {
 		return nil, ErrNotFound
 	}
+
+	st := c.state
+	st.flightMu.Lock()
+	if call, ok := st.inflight[key]; ok {
+		st.flightMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-call.done:
+			if call.err != nil {
+				return nil, call.err
+			}
+			return append([]byte(nil), call.body...), nil
+		}
+	}
+	call := &inflightCall{done: make(chan struct{})}
+	st.inflight[key] = call
+	st.flightMu.Unlock()
+
+	body, err := c.fetchAndCache(ctx, url, path, extra, validate)
+	call.body, call.err = body, err
+	close(call.done)
+
+	st.flightMu.Lock()
+	delete(st.inflight, key)
+	st.flightMu.Unlock()
+
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), body...), nil
+}
+
+func (c *Client) fetchAndCache(ctx context.Context, url, path string, extra http.Header, validate func([]byte) error) ([]byte, error) {
 	var lastErr error
 	attempts := c.maxAttempts
 	if attempts < 1 {
@@ -88,6 +179,9 @@ func (c *Client) GetWith(ctx context.Context, url, key string, maxAge time.Durat
 		}
 		resp, err := c.do(ctx, url, extra)
 		if err != nil {
+			if errors.Is(err, ErrRateLimited) || ctx.Err() != nil {
+				return nil, err
+			}
 			lastErr = err
 			continue
 		}
@@ -97,12 +191,17 @@ func (c *Client) GetWith(ctx context.Context, url, key string, maxAge time.Durat
 		case err != nil:
 			lastErr = err
 		case resp.StatusCode == http.StatusOK:
-			return body, write(path, body)
+			if validate != nil {
+				if err := validate(body); err != nil {
+					return nil, err
+				}
+			}
+			return body, writeAtomic(path, body)
 		case resp.StatusCode == http.StatusNotFound:
-			_ = write(path+".404", nil)
+			_ = writeAtomic(path+".404", nil)
 			return nil, ErrNotFound
 		case resp.StatusCode == http.StatusTooManyRequests:
-			lastErr = fmt.Errorf("GET %s: %w", url, ErrRateLimited)
+			return nil, fmt.Errorf("GET %s: %w", url, ErrRateLimited)
 		case resp.StatusCode >= 500:
 			lastErr = fmt.Errorf("GET %s: %s", url, resp.Status)
 		default:
@@ -129,29 +228,61 @@ func (c *Client) Download(ctx context.Context, url, key string, maxAge time.Dura
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
-	tmp, err := os.Create(path + ".part")
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.part")
 	if err != nil {
 		return "", err
 	}
+	tmpPath := tmp.Name()
 	if _, err := io.Copy(tmp, resp.Body); err != nil {
 		tmp.Close()
+		_ = os.Remove(tmpPath)
 		return "", err
 	}
 	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
 		return "", err
 	}
-	return path, os.Rename(path+".part", path)
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return path, nil
+}
+
+func (c *Client) waitTurn(ctx context.Context) error {
+	st := c.state
+	if st == nil || st.interval <= 0 {
+		return ctx.Err()
+	}
+	st.rateMu.Lock()
+	now := time.Now()
+	slot := now
+	if st.nextSlot.After(now) {
+		slot = st.nextSlot
+	}
+	st.nextSlot = slot.Add(st.interval)
+	wait := slot.Sub(now)
+	st.rateMu.Unlock()
+	if wait <= 0 {
+		return ctx.Err()
+	}
+	return sleep(ctx, wait)
 }
 
 func (c *Client) do(ctx context.Context, url string, extra http.Header) (*http.Response, error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-c.tokens:
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
+	}
+	host := req.URL.Host
+	if c.coolingDown(host) {
+		return nil, fmt.Errorf("GET %s: %w", host, ErrRateLimited)
+	}
+	if err := c.waitTurn(ctx); err != nil {
+		return nil, err
+	}
+	if c.coolingDown(host) {
+		return nil, fmt.Errorf("GET %s: %w", host, ErrRateLimited)
 	}
 	req.Header.Set("User-Agent", c.ua)
 	for k, vs := range extra {
@@ -164,7 +295,31 @@ func (c *Client) do(ctx context.Context, url string, extra http.Header) (*http.R
 	if filepath.Ext(url) == ".zip" {
 		hc = &http.Client{}
 	}
-	return hc.Do(req)
+	resp, err := hc.Do(req)
+	if err == nil && resp.StatusCode == http.StatusTooManyRequests {
+		now := time.Now()
+		until := now.Add(time.Minute)
+		retry := resp.Header.Get("Retry-After")
+		if seconds, err := strconv.ParseUint(retry, 10, 32); err == nil && seconds > 0 {
+			until = now.Add(time.Duration(seconds) * time.Second)
+		} else if date, err := http.ParseTime(retry); err == nil && date.After(now) {
+			until = date
+		}
+		c.state.rateMu.Lock()
+		if until.After(c.state.cooldown[host]) {
+			c.state.cooldown[host] = until
+		}
+		c.state.rateMu.Unlock()
+	}
+	return resp, err
+}
+
+// A bulk run must stop contacting a rate-limited origin across symbols and
+// workers, while cached data and other origins remain available.
+func (c *Client) coolingDown(host string) bool {
+	c.state.rateMu.Lock()
+	defer c.state.rateMu.Unlock()
+	return c.state.cooldown[host].After(time.Now())
 }
 
 // CacheDir is the on-disk cache root this client writes to.
@@ -175,11 +330,37 @@ func fresh(path string, maxAge time.Duration) bool {
 	return err == nil && time.Since(st.ModTime()) < maxAge
 }
 
-func write(path string, body []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+// writeAtomic writes to a temp file in the same directory and renames it into place so
+// concurrent readers never observe a partially written cache file.
+func writeAtomic(path string, body []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(path, body, 0o644)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(body); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func sleep(ctx context.Context, d time.Duration) error {

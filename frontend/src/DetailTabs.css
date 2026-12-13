@@ -1,0 +1,26 @@
+.detail-tabs.research-tabs { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.research-group:not([hidden]) { display: grid; gap: 14px; min-width: 0; }
+.research-group { scroll-margin-top: var(--tab-offset); }
+.research-tabs [role="tab"]:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+#tab-finance .tab-status { background: var(--warn-bg); color: var(--warn-ink); }
+
+@media (max-width: 820px) {
+  .page.detail-page { --tab-offset: 58px; }
+  .research-tabs .tab-status {
+    position: absolute; width: 5px; height: 5px; top: 3px; right: 4px;
+    padding: 0; font-size: 0; background: var(--accent);
+  }
+  #tab-finance .tab-status, .research-tabs #tab-judgement .tab-status { background: var(--warn-ink); }
+}
+@media (max-width: 480px) {
+  .detail-tabs.research-tabs { gap: 1px; padding: 3px; }
+  .detail-tabs.research-tabs button { padding: 0; font-size: 12px; }
+}
+
+@media (max-width: 365px) {
+  .detail-tabs.research-tabs {
+    grid-template-columns: 1fr 1.23fr 1.23fr .89fr 1fr;
+    margin-inline: -6px;
+  }
+  .detail-tabs.research-tabs button { font-size: 11px; }
+}

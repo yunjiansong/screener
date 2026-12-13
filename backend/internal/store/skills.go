@@ -42,6 +42,10 @@ CREATE TABLE IF NOT EXISTS skill_runs (
 CREATE INDEX IF NOT EXISTS skill_runs_cik ON skill_runs(cik, id DESC);`
 
 type Skill struct {
+	Template     string   `json:"templateId,omitempty"`
+	Category     string   `json:"category,omitempty"`   // "research" | "tracking"
+	BlindPrice   bool     `json:"blindPrice,omitempty"` // true when price/valuation are stripped
+	RequiresL4   bool     `json:"requiresL4,omitempty"` // true when saved L4 judgement is required
 	ID           int64    `json:"id"`
 	Name         string   `json:"name"`
 	Description  string   `json:"description"`
@@ -54,6 +58,8 @@ type Skill struct {
 }
 
 type SkillRun struct {
+	FilingHash   string          `json:"filingHash,omitempty"`
+	SnapshotID   string          `json:"snapshotId,omitempty"`
 	ID           int64           `json:"id"`
 	SkillID      int64           `json:"skillId"`
 	SkillName    string          `json:"skillName"`
@@ -162,9 +168,9 @@ func (s *Store) SaveSkillRun(x SkillRun) (int64, error) {
 	if x.Meta == nil {
 		x.Meta = json.RawMessage("{}")
 	}
-	r, err := s.db.Exec(`INSERT INTO skill_runs(skill_id,skill_name,instructions,include_json,cik,ticker,at,engine,model,price,basis,output,duration_ms,error,meta_json)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, x.SkillID, x.SkillName, x.Instructions, includeJSON(x.Include), x.CIK, x.Ticker, x.At,
-		x.Engine, x.Model, x.Price, x.Basis, x.Output, x.DurationMs, x.Error, string(x.Meta))
+	r, err := s.db.Exec(`INSERT INTO skill_runs(skill_id,skill_name,instructions,include_json,cik,ticker,at,engine,model,price,basis,output,duration_ms,error,meta_json,snapshot_id,filing_hash)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, x.SkillID, x.SkillName, x.Instructions, includeJSON(x.Include), x.CIK, x.Ticker, x.At,
+		x.Engine, x.Model, x.Price, x.Basis, x.Output, x.DurationMs, x.Error, string(x.Meta), x.SnapshotID, x.FilingHash)
 	if err != nil {
 		return 0, err
 	}
@@ -173,7 +179,7 @@ func (s *Store) SaveSkillRun(x SkillRun) (int64, error) {
 
 // SkillRuns returns a company's skill results, newest first.
 func (s *Store) SkillRuns(cik int, limit int) ([]SkillRun, error) {
-	rows, err := s.db.Query(`SELECT id,skill_id,skill_name,instructions,include_json,cik,ticker,at,engine,model,price,basis,output,duration_ms,error,meta_json
+	rows, err := s.db.Query(`SELECT id,skill_id,skill_name,instructions,include_json,cik,ticker,at,engine,model,price,basis,output,duration_ms,error,meta_json,snapshot_id,filing_hash
 		FROM skill_runs WHERE cik=? ORDER BY id DESC LIMIT ?`, cik, limit)
 	if err != nil {
 		return nil, err
@@ -184,7 +190,7 @@ func (s *Store) SkillRuns(cik int, limit int) ([]SkillRun, error) {
 		var x SkillRun
 		var inc, meta string
 		if err := rows.Scan(&x.ID, &x.SkillID, &x.SkillName, &x.Instructions, &inc, &x.CIK, &x.Ticker, &x.At, &x.Engine, &x.Model,
-			&x.Price, &x.Basis, &x.Output, &x.DurationMs, &x.Error, &meta); err != nil {
+			&x.Price, &x.Basis, &x.Output, &x.DurationMs, &x.Error, &meta, &x.SnapshotID, &x.FilingHash); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(inc), &x.Include)

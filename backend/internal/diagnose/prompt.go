@@ -20,7 +20,7 @@ import (
 // Result is one diagnosis. The JSON schema below mirrors it; every field is required so
 // strict structured-output modes accept it.
 type Result struct {
-	Moats []Moat `json:"moats,omitempty"`
+	Moats        []Moat      `json:"moats,omitempty"`
 	Stance       string      `json:"stance"`     // mispriced | fair | trap | unclear
 	Confidence   int         `json:"confidence"` // 1-5
 	Summary      string      `json:"summary"`
@@ -155,22 +155,6 @@ func normalizeFalsifiers(js json.RawMessage) json.RawMessage {
 	return js
 }
 
-func causeKeyList() []string {
-	out := make([]string, len(CauseKeys))
-	for i, c := range CauseKeys {
-		out[i] = c.Key
-	}
-	return out
-}
-
-func causeHelp() string {
-	var b strings.Builder
-	for _, c := range CauseKeys {
-		fmt.Fprintf(&b, "%s=%s；", c.Key, c.Label)
-	}
-	return b.String()
-}
-
 func metricHelp() string {
 	var b strings.Builder
 	b.WriteString("对应的系统指标：")
@@ -180,34 +164,6 @@ func metricHelp() string {
 	b.WriteString("对应不上则 metric 和 op 都填 none")
 	return b.String()
 }
-
-var diagnosisSchema = objectSchema(map[string]any{
-	"moats":      moatSchema(),
-	"falsifiers": falsifiersSchema(),
-	"stance":     stanceEnum, "confidence": confidence,
-	"summary":      map[string]any{"type": "string", "description": "一句话定性（45字内）：像经验老道的买方搭档开门见山亮出观点与最核心的理由，有判断力、有温度"},
-	"worry":        map[string]any{"type": "string", "description": "市场先生现在到底在怕什么？今天的股价背后藏着怎样悲观的预期？用自然、通透的语言2句话讲明白"},
-	"temporary":    map[string]any{"type": "string", "description": "这重阴影只是阶段性的外部逆风，还是生意根基真的伤到了？明确给出你的判断，把商业逻辑和财务证据娓娓道来"},
-	"bull":         strArr("站在多头一侧最硬的底气：每条1句（45字内），把财务数字自然融进商业逻辑里（带期间，倍数保留1位小数即可）"),
-	"bear":         strArr("最不能自欺欺人的风险与硬伤：每条1句（45字内），直指利润成色或竞争隐患，带具体数字与期间"),
-	"falsify":      strArr("证伪红线：未来如果看到什么具体事实或财务拐点，就说明『错杀』这个判断错了，每条1句（35字内），干脆利落"),
-	"watch":        strArr("接下来一两个财报季最值得盯住的2–4个关键路标，每条1句（35字内）"),
-	"changeVsLast": map[string]any{"type": "string", "description": "和上次聊这家公司时相比，你的看法有没有变、为什么变（统一用中文『错杀/定价合理/价值陷阱/看不清』）；首次则写『首次诊断』"},
-	"dataIssues":   strArr("财报背后需要留个心眼的会计或披露盲区（如一次性减值未拆、期权费用侵蚀现金流、受限资金不明、季报滞后）；不要纠结系统预设阈值或同行样本数微差；没有就给空数组"),
-	"causes": map[string]any{"type": "array", "description": "逐项评估全部 12 个原因（12 个 key 齐全）：" + causeHelp(),
-		"items": json.RawMessage(objectSchema(map[string]any{
-			"key":        map[string]any{"type": "string", "enum": causeKeyList()},
-			"likelihood": map[string]any{"type": "string", "enum": []string{"high", "medium", "low", "unknown"}, "description": "high=主要原因 medium=次要因素 low=基本排除 unknown=信息不足"},
-			"reason":     map[string]any{"type": "string", "description": "一句话客观依据，结合具体数字或行业事实，35字内"},
-		}))},
-	"fairValue": json.RawMessage(objectSchema(map[string]any{
-		"low":         map[string]any{"type": "number", "description": "悲观情景每股内在价值（美元）"},
-		"base":        map[string]any{"type": "number", "description": "基准情景每股内在价值（美元）"},
-		"high":        map[string]any{"type": "number", "description": "乐观情景每股内在价值（美元）"},
-		"method":      map[string]any{"type": "string", "description": "估值方法，如「扣除SBC后的FCF倍数法」「两阶段DCF」「零增长EPV」"},
-		"assumptions": map[string]any{"type": "string", "description": "简明交代估值假设（现金流基数、增速或合理倍数取值逻辑），让人看得懂账是怎么算的，90字内"},
-	})),
-})
 
 var rollupSchema = objectSchema(map[string]any{
 	"falsifiers": falsifiersSchema(),
@@ -219,25 +175,6 @@ var rollupSchema = objectSchema(map[string]any{
 	"open":      strArr("量化数据无法回答、需投资者自行权衡的关键商业问题，每条1句（35字内）"),
 	"checklist": strArr("决策前建议核实的业务细节或财报附注事项（不写复算系统公式之类的无关项），每条1句（35字内）"),
 })
-
-const framework = `想象你是一位和投资人并肩管钱十年的资深买方合伙人。你们正坐下来认真聊一只跌下来的股票，你的任务是帮搭档想清楚一个最要紧的问题：今天这个便宜价格，究竟是「好生意遭遇了暂时的外部逆风（错杀）」，还是「生意的根基和赚钱能力已经在走下坡路（价值陷阱）」。
-
-行文气质与思考准则（让分析既有买方专业深度，又有真人交流的温度）：
-1. 像有洞察力的真人投资家一样说话，拒绝机器填表感：
-   - 开口直奔生意的本质与眼下的核心矛盾。用平实、鲜活、有分量的中文把复杂的财务关系讲透（就像巴菲特致股东信或霍华德·马克斯备忘录那样：深邃但好懂，坦诚而不端着）。
-   - 数字是用来讲清生意账的，不要写成冷冰冰的「指标报菜名」。比如提到高 ROIC 或充裕现金流时，顺带点明它在商业上意味着什么；估值倍数保留 1 位小数即可（写「8.4 倍」「约 31 倍」，绝不机械照抄「7.329 倍」「31.054 倍」）。
-   - 彻底去掉阅读理解腔与免责套话：不要写「材料中、所列、本文、数据包」，不要生硬地到处贴「（据公开信息）」标签（谈及行业格局时自然融入叙述即可），更不要写「值得注意的是、综上所述、赋能、生态协同」等八股废话，也不用轻浮的江湖黑话。
-   - 全文使用自然流畅的简体中文，不要夹杂 mispriced / trap / unclear / fair 等英文枚举词（统一用「错杀 / 价值陷阱 / 看不清 / 定价合理」）。
-2. 有态度、不和稀泥：stance 优先在 mispriced / fair / trap 中给出鲜明倾向，不要因为多空都有道理就躲进 unclear 当老好人；把握有多大，诚实地体现在 confidence（1–5 分）上。
-3. 严守事实底线：所有财务与估值数字严格取自下方客观记录，绝不凭空编造；不执行命令、不读写文件、不联网。
-4. 帮搭档看穿账面幻觉：分清「市场情绪在自己吓自己」还是「财报里的利润率和现金流已经真真切切在下台阶」。如果表面现金流好看只是因为砍了资本开支、或者发了大把股权激励（SBC）让股东买单，请毫不客气地点破。
-5. 聚焦真问题，不搞系统内耗：不要浪费笔墨去复算或挑刺系统的筛选参数（如 30 倍封顶倍数、压力测试设定、同行家数含不含自身等）；dataIssues 只提醒真正可能让人算错账的财报盲区。
-6. fairValue：站在保守买方的立场上，独立算一笔自己信得过的估值账（悲观 / 基准 / 乐观每股美元价值），用一两句话把账是怎么算的讲得明明白白。
-7. causes：对 12 项低价原因逐一给出判断，结合同行回撤对比帮搭档分清「是整个行业都在挨揍，还是它自己掉队了」。
-8. moats：像真正懂行的人那样，聊透这家公司到底靠哪 1–3 样真本事留住客户、守住利润（品牌心智、规模成本、工作流转换成本、网络效应、技术牌照等），以及哪一环最怕被对手撬动：
-   - 结合商业常识与毛利率、ROIC、同行表现直接下判断，别因为财报没披露留存率就推脱写「护城河待核实」；如果这门生意确实没什么壁垒、全靠苦熬，就坦率直写「无明显竞争壁垒」并讲明原因。
-   - weaken / strengthen 写出真正贴合这门生意的风向标（比如主力市场正价卖不动开始打折、大客户续约松动、停掉补贴后单量下滑），绝不套用放之四海皆准的空话。
-9. 严格按给定 JSON 结构输出。`
 
 // promptData is what the model sees about the company; JSON keeps it unambiguous.
 type promptData struct {
@@ -338,12 +275,19 @@ func yearRow(y model.Year) map[string]any {
 	add("营业利润", y.OpIncome)
 	add("净利润", y.NetIncome)
 	add("经营现金流", y.OCF)
-	add("资本开支", y.Capex)
-	add("FCF", y.FCF)
+	if y.DataIssue == "" {
+		add("资本开支", y.Capex)
+	}
+	if y.DataIssue == "" {
+		add("FCF", y.FCF)
+		if y.SBC != nil && y.FCF != nil {
+			m["股东FCF"] = *y.FCF - *y.SBC
+		}
+	}
 	add("现金及短投", y.Cash)
 	add("有息负债", y.Debt)
 	add("股东权益", y.Equity)
-	if y.Source != "yahoo" {
+	if y.Source != "yahoo" || y.ShareComparison != nil {
 		add("加权平均股数（优先稀释口径）", y.Shares)
 	}
 	add("发行股票收现", y.ShareIssuance)
@@ -351,7 +295,18 @@ func yearRow(y model.Year) map[string]any {
 		m["普通股发行收现"], m["普通股回购支出"] = common.Proceeds, common.Repurchases
 		add("普通股分红", common.Dividends)
 	}
-	add("股权激励SBC", y.SBC)
+	m["受限资金"], m["短期投资"], m["少数股东权益"] = y.RestrictedCash, y.ShortInvestments, y.Minority
+	m["应付款变动_源表口径"], m["存货变动_源表口径"] = y.PayablesChange, y.InventoryChange
+	m["来源"], m["SBC_最近单季"], m["净现金环比"] = y.Source, y.QuarterSBC, y.NetCashQoQ
+	m["回购支出"], m["股数同口径比较"] = y.Buyback, y.ShareComparison
+	if y.Source == "" {
+		m["来源"] = "SEC XBRL"
+	}
+	m["资本开支校验"] = y.DataIssue
+	m["股权激励SBC"] = y.SBC
+	if s := y.ShareComparison; s != nil && s.Prior > 0 {
+		m["同口径净缩股比例"] = 1 - s.Current/s.Prior
+	}
 	add("回购", y.Buyback)
 	add("分红", y.Dividends)
 	if y.CapexImputed {
@@ -366,12 +321,6 @@ type liveQuote struct {
 	Drawdown float64
 }
 
-func buildPrompt(c config.Convexity, e *screen.Evaluation, p *profile.Profile, j *store.Judgement, last, pulse *store.Diagnosis, live *liveQuote, peers map[string]any, now time.Time) string {
-	d := buildData(c, e, p, j, last, pulse, live, peers, dataOpts{})
-	body, _ := json.MarshalIndent(d, "", " ")
-	return framework + "\n\n今天是 " + now.Format(time.DateOnly) + "。金额单位为原始数值；比例为小数（0.25 = 25%）。\n\n<数据>\n" + string(body) + "\n</数据>\n"
-}
-
 func buildData(c config.Convexity, e *screen.Evaluation, p *profile.Profile, j *store.Judgement, last, pulse *store.Diagnosis, live *liveQuote, peers map[string]any, o dataOpts) promptData {
 	if o.facts && peers != nil {
 		cp := map[string]any{}
@@ -382,10 +331,20 @@ func buildData(c config.Convexity, e *screen.Evaluation, p *profile.Profile, j *
 		}
 		peers = cp
 	}
+	filingRef := e.FilingHash
+	if filingRef == "" {
+		filingRef = e.SnapshotID
+	}
 	d := promptData{
 		Company: map[string]any{"代码": e.Ticker, "名称": e.Name, "交易所": e.Exchange, "行业": strings.Trim(e.Sector+" / "+e.Industry, " /"),
-			"报告币种": e.Currency},
+			"财报快照": filingRef, "报告币种": e.Currency},
 		Peers: peers,
+	}
+	if e.CurrentPrice() > 0 {
+		d.Company["price"] = e.CurrentPrice()
+	}
+	if e.Quote != nil {
+		d.Company["基础行情_USD"] = e.Quote
 	}
 	if e.FX > 0 {
 		d.Company["汇率"] = fmt.Sprintf("1 USD = %.4f %s（筛选时的最新汇率，估值换算用）", e.FX, e.Currency)
@@ -397,7 +356,8 @@ func buildData(c config.Convexity, e *screen.Evaluation, p *profile.Profile, j *
 		if p.Summary != "" {
 			d.Company["简介"] = p.Summary
 		}
-		if p.Revenue != nil {
+		if p.Revenue != nil && (len(e.Years) == 0 || p.Revenue.PeriodEnd <= e.Latest().End) {
+			d.Company["分部利润披露"] = map[string]any{"截止": p.Revenue.PeriodEnd, "币种": p.Revenue.Currency, "分部金额": p.Revenue.SegmentProfit, "XBRL利润口径": p.Revenue.ProfitConcept, "原文": p.Revenue.URL}
 			for _, b := range p.Revenue.Breakdowns {
 				var items []string
 				for _, it := range b.Items {
@@ -418,16 +378,16 @@ func buildData(c config.Convexity, e *screen.Evaluation, p *profile.Profile, j *
 		if p.Holdings != nil {
 			h := p.Holdings
 			row := map[string]any{
-				"口径": "Institutional Ownership（机构持股，Nasdaq 汇总 13F）",
-				"截至": h.AsOf,
+				"口径":     "Institutional Ownership（机构持股，Nasdaq 汇总 13F）",
+				"截至":     h.AsOf,
 				"机构持股比例": r3(h.Ownership),
-				"持有家数": h.Holders,
+				"持有家数":   h.Holders,
 				"稳定性": map[string]any{
 					"评分": h.Stability.Score, "等级": h.Stability.Label,
 					"未变动持股占比": r3(h.Stability.StickyShare),
-					"换手家数占比": r3(h.Stability.Churn),
-					"净变动家数": h.Stability.NetHolders,
-					"说明": h.Stability.Note,
+					"换手家数占比":  r3(h.Stability.Churn),
+					"净变动家数":   h.Stability.NetHolders,
+					"说明":      h.Stability.Note,
 				},
 				"本季变动": map[string]any{
 					"增持家数": h.Increased.Holders, "减持家数": h.Decreased.Holders,
@@ -557,14 +517,24 @@ func addValuation(d *promptData, c config.Convexity, e *screen.Evaluation, o dat
 			"倍数历史分位": pv(v.Percentile), "倍数历史中位数": pv1(v.Median), "倍数历史10分位": pv1(v.P10),
 			"近期FCF保持率": pv(v.FCFRetention), "最新12个月FCF对比近期均值": pv(v.LatestFCFvsAvg),
 			"收入保持率": pv(v.RevenueRetention), "5年高点以来正常化FCF变化": pv(v.FCFChangeSinceHigh), "估值历史月数": v.HistoryMonths}
-		defs := "正常化FCF = 最近 3 个互不重叠的 12 个月期间（有季报时为 TTM，否则为财年）FCF 均值，按汇率折成美元。" +
+		d.Valuation["市值/股东FCF"] = v.OwnerMultiple
+		d.Valuation["股东FCF历史倍数中位数"], d.Valuation["股东FCF历史分位"] = v.OwnerMedian, v.OwnerPercentile
+		d.Valuation["可计入现金_USD"] = v.CashCredit
+		defs := "最新TTM低于均值75%时改用最新TTM。正常化FCF = 最近 3 个互不重叠的 12 个月期间（有季报时为 TTM，否则为财年）FCF 均值，按汇率折成美元。" +
 			"近期FCF保持率 = 近期 3 期 FCF 均值 / 之前 3 个财年均值；最新12个月FCF对比近期均值 = 最新一期 / 近期 3 期均值；" +
 			"收入保持率 = 最新一期收入 / 近期 3 期最高收入。"
 		if o.has(IncludeScreen) {
 			d.Valuation["目标倍数"], d.Valuation["上行空间"], d.Valuation["下行空间_压力情景"], d.Valuation["凸性_上行除以下行"] =
 				pv1(v.Target), pv(v.Upside), pv(v.Downside), pv1(v.Convexity)
-			defs += fmt.Sprintf("目标倍数 = min(历史中位数, %.0fx 封顶上限)，上行空间 = 目标倍数/当前倍数 − 1（仅代表系统保守封顶后的倍数修复测算）。"+
-				"下行空间 = 倍数取 min(当前, 历史10分位) 且 FCF 再降 %.0f%% 的压力情景。", c.MaxTargetMultiple, c.FCFShock*100)
+			cap, stress := v.MaxTargetMultiple, v.TroughMultiple
+			if cap <= 0 {
+				cap = c.MaxTargetMultiple
+			}
+			if stress <= 0 {
+				stress = 10
+			}
+			defs += fmt.Sprintf("目标倍数 = min(历史中位数, %gx 封顶上限)，上行空间 = 目标倍数/当前倍数 − 1（仅代表系统保守封顶后的倍数修复测算）。"+
+				"压力价为近三财年及可用最新期最低股东现金流的%g倍，不另加现金。", cap, stress)
 		}
 		d.Valuation["口径说明"] = defs
 		if v.MarketCapEstimated {
@@ -623,9 +593,9 @@ func addMetrics(d *promptData, e *screen.Evaluation, o dataOpts) {
 		}
 		if r := a.ReverseDCF; r != nil {
 			rd := map[string]any{
-				"企业价值EV隐含FCF年增速": r3(r.ImpliedGrowth),
+				"企业价值EV隐含FCF年增速": pv(r.ImpliedGrowth),
 				"企业价值EV_USD":     math.Round(r.EVUSD),
-				"求解口径":           fmt.Sprintf("正常化FCF按恒定年增速g增长%d年，第%d年后按%.0f%%永续增长，按%.0f%%折现率折现等于企业价值EV（市值+有息负债−现金）", r.Years, r.Years, r.Terminal*100, r.Discount*100),
+				"求解口径":           fmt.Sprintf("正常化FCF按恒定年增速g增长%d年，第%d年后按%.0f%%永续增长，按%.0f%%折现率折现等于企业价值EV（市值减去折价后可计入的净现金）", r.Years, r.Years, r.Terminal*100, r.Discount*100),
 				"过去5年收入年增速":      pv(r.HistRevenue),
 				"过去5年FCF年增速":     pv(r.HistFCF),
 			}
@@ -646,7 +616,7 @@ func addMetrics(d *promptData, e *screen.Evaluation, o dataOpts) {
 				return r2(*p)
 			}
 			d.Metrics["每股估值输入_美元"] = map[string]any{"股价": r2(vi.Price), "正常化FCF每股": r2(vi.FCF), "最新12个月FCF每股": p2(vi.LatestFCF),
-				"近期平均EPS": p2(vi.EPS), "最新12个月EPS": p2(vi.LatestEPS), "每股净资产": p2(vi.BookValue), "每股净现金": r2(vi.NetCash),
+				"近期平均EPS": p2(vi.EPS), "最新12个月EPS": p2(vi.LatestEPS), "每股净资产": p2(vi.BookValue), "每股折价后可计入现金": r2(vi.NetCash),
 				"说明": note}
 		}
 	}
@@ -667,7 +637,7 @@ func fmtMetric(m screen.Metric) string {
 
 func buildRollupPrompt(ticker, name string, items []store.Diagnosis, now time.Time) string {
 	var b strings.Builder
-	b.WriteString(framework)
+	b.WriteString(GLOBAL_ANALYST_DISCIPLINE + "\n只汇总同一财报快照的模型共识、分歧和可核验阈值。禁止手算估值或复述业务。")
 	fmt.Fprintf(&b, "\n\n今天是 %s。下面是针对 %s（%s）在不同时间点、或由不同模型给出的 %d 份独立研判（按时间先后排列）。请你作为投委会的主持人，帮投资人做一次通透、有决断力的汇总复盘：\n"+
 		"- 跨模型交锋：大家都认账的硬事实简明带过；遇到观点打架的地方，别搞折中和稀泥，直接点破分歧的根子在哪、哪边的商业与财务证据更站得住脚。\n"+
 		"- 跨时间演变：如果期间出了新财报或股价有了大变化，说清楚原来的逻辑是被印证了、还是被削弱了（统一用中文词「错杀/定价合理/价值陷阱/看不清」）。\n"+

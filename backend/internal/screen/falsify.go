@@ -28,6 +28,7 @@ type MetricDef struct {
 
 // FalsifyMetricDefs lists what a condition can refer to, in display order.
 var FalsifyMetricDefs = []MetricDef{
+	{"netCashQoQ", "净现金环比", "pct"},
 	{"grossMargin", "毛利率", "pct"},
 	{"opMargin", "营业利润率", "pct"},
 	{"fcfMargin", "FCF 利润率", "pct"},
@@ -81,31 +82,50 @@ func FalsifyMetrics(e *Evaluation, livePrice float64) map[string]float64 {
 		if last.FCF != nil {
 			m["fcfMargin"] = *last.FCF / r
 		}
-		if n := len(ys); n >= 2 && ys[n-2].Revenue != nil && *ys[n-2].Revenue > 0 {
-			m["revenueGrowth"] = r / *ys[n-2].Revenue - 1
+	}
+	if growth := latestGrowth(&e.Company); growth != nil {
+		m["revenueGrowth"] = *growth
+	}
+	y := e.Latest()
+	for k, v := range map[string]*float64{"ocf": y.OCF, "fcf": y.FCF, "debt": y.Debt, "netCashQoQ": y.NetCashQoQ} {
+		if v != nil && (k != "fcf" || y.DataIssue == "") {
+			m[k] = *v
 		}
 	}
-	if v := e.Valuation; v != nil {
-		price, scale := v.Price, 1.0
-		if livePrice > 0 && v.Price > 0 {
-			price, scale = livePrice, livePrice/v.Price
-		}
+	if y.Cash != nil && y.Debt != nil {
+		m["netCash"] = *y.Cash - *y.Debt
+	}
+	price := livePrice
+	if price <= 0 {
+		price = e.CurrentPrice()
+	}
+	if price > 0 {
 		m["price"] = price
-		if v.High5y > 0 {
+	}
+	if q := e.Quote; q != nil {
+		if q.High > 0 && price > 0 {
+			m["drawdown"] = price/math.Max(q.High, price) - 1
+		} else if q.Drawdown != nil && livePrice <= 0 {
+			m["drawdown"] = *q.Drawdown
+		}
+	}
+	if v := e.Valuation; v != nil && v.Price > 0 && price > 0 {
+		scale := price / v.Price
+		if _, known := m["drawdown"]; !known && v.High5y > 0 {
 			m["drawdown"] = price/math.Max(v.High5y, price) - 1
 		}
 		if v.FCFYield != nil {
 			m["fcfYield"] = *v.FCFYield / scale
 		}
-		if v.Percentile != nil {
-			m["percentile"] = *v.Percentile // historical rank: not re-ranked on live price
+		if rank := v.PercentileAtPrice(price); rank != nil {
+			m["percentile"] = *rank
 		}
 		if v.LatestFCFvsAvg != nil {
 			m["fcfVsAvg"] = *v.LatestFCFvsAvg
 		}
 	}
-	if a := e.Analysis; a != nil && a.FScore != nil {
-		m["fscore"] = float64(a.FScore.Value)
+	if f := piotroski(&e.Company); f != nil {
+		m["fscore"] = float64(f.Value)
 	}
 	return m
 }

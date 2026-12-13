@@ -6,22 +6,31 @@
 //	screener profile TICKER print the business overview / revenue / news card as JSON
 //	screener alerts         scan the watchlist once and email what fired
 //	screener serve          serve the web UI and API (also scans the watchlist on a schedule)
+//	screener -open serve    start or reuse the local service and open its UI on macOS
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"stockscreener/internal/api"
 	"stockscreener/internal/config"
+	"stockscreener/internal/gateway"
 	"stockscreener/internal/pipeline"
 	"stockscreener/internal/profile"
 	"stockscreener/internal/screen"
@@ -30,17 +39,34 @@ import (
 
 func main() {
 	cfgPath := flag.String("config", "config.json", "config file (optional; defaults apply)")
+	autoOpen := flag.Bool("open", false, "open or reuse the local web UI on macOS")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: screener [-config file] run | show TICKER | profile TICKER | alerts | serve")
+		fmt.Fprintln(os.Stderr, "usage: screener [-config file] run | show TICKER | profile TICKER | alerts | [-open] serve")
 	}
 	flag.Parse()
-	if flag.NArg() == 0 {
+	if flag.NArg() == 0 || (*autoOpen && flag.Arg(0) != "serve") {
 		flag.Usage()
 		os.Exit(2)
 	}
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		log.Fatal("config: ", err)
+	}
+	// Opening the store recovers unfinished jobs. Reserve the port before
+	// touching the database so a second launch cannot interrupt active work.
+	var listener net.Listener
+	if flag.Arg(0) == "serve" {
+		listener, err = net.Listen("tcp", cfg.Listen)
+		if err != nil {
+			if *autoOpen && errors.Is(err, syscall.EADDRINUSE) {
+				if err := openUI(cfg.Listen); err != nil {
+					log.Fatalf("%s 已被占用。%v", cfg.Listen, err)
+				}
+				return
+			}
+			log.Fatalf("无法监听 %s，未启动服务。%v", cfg.Listen, err)
+		}
+		defer listener.Close()
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		log.Fatal(err)
@@ -79,8 +105,8 @@ func main() {
 		}
 		var e screen.Evaluation
 		_ = json.Unmarshal(raw, &e)
-		pc := profile.NewClients(cfg.SECUserAgent, filepath.Join(cfg.DataDir, "cache"))
-		out, _ := json.MarshalIndent(profile.Build(ctx, pc, profile.Company{CIK: e.CIK, Ticker: e.Ticker, Name: e.Name}), "", "  ")
+		gw := gateway.New(cfg)
+		out, _ := json.MarshalIndent(profile.Build(ctx, gw.ProfileClients(), profile.Company{CIK: e.CIK, Ticker: e.Ticker, Name: e.Name}), "", "  ")
 		fmt.Println(string(out))
 	case "alerts":
 		res, err := api.New(ctx, cfg, st).Alerts.Scan(ctx)
@@ -95,19 +121,107 @@ func main() {
 			fmt.Println("  错误:", e)
 		}
 	case "serve":
-		log.Printf("http://%s", cfg.Listen)
+		addr := cfg.Listen
+		if strings.HasSuffix(addr, ":0") {
+			addr = listener.Addr().String()
+		}
+		log.Printf("http://%s", addr)
 		app := api.New(ctx, cfg, st)
 		go app.Alerts.Loop(ctx) // scheduled watchlist scans
 		go app.AI.Loop(ctx)     // AI diagnosis queue + scheduled diagnoses
 		srv := &http.Server{Addr: cfg.Listen, Handler: app.Handler()}
 		go func() { <-ctx.Done(); _ = srv.Close() }()
-		if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+		if *autoOpen {
+			go func() {
+				if err := openUI(addr); err != nil {
+					log.Printf("服务已启动，无法自动打开页面。%v", err)
+				}
+			}()
+		}
+		if err := srv.Serve(listener); err != http.ErrServerClosed {
 			log.Fatal(err)
 		}
 	default:
 		flag.Usage()
 		os.Exit(2)
 	}
+}
+
+// Only probe local addresses. Wildcard listeners must be reached via loopback
+// for administrator requests, and the OS may have assigned an ephemeral port.
+func localURL(addr string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	p, portErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || portErr != nil || p == 0 {
+		return "", fmt.Errorf("无效监听地址 %q", addr)
+	}
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	case "localhost":
+	default:
+		if !net.ParseIP(host).IsLoopback() {
+			return "", errors.New("仅支持自动打开本机回环地址")
+		}
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/", nil
+}
+
+func openUI(addr string) error {
+	url, err := localURL(addr)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{
+		Timeout:       5 * time.Second,
+		Transport:     &http.Transport{}, // never forward local probes to a proxy
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	defer client.CloseIdleConnections()
+	if err := checkUI(client, url); err != nil {
+		return err
+	}
+	if err := exec.Command("open", url).Run(); err != nil {
+		return fmt.Errorf("请手动打开 %s。%w", url, err)
+	}
+	return nil
+}
+
+func checkUI(client *http.Client, url string) error {
+	home, err := client.Get(url)
+	if err != nil {
+		return fmt.Errorf("无法连接选股系统。%w", err)
+	}
+	body, err := io.ReadAll(io.LimitReader(home.Body, 64<<10))
+	home.Body.Close()
+	if err != nil || home.StatusCode != http.StatusOK || !strings.Contains(string(body), "<title>CareySon 选股系统</title>") {
+		return errors.New("未识别到选股系统首页，请检查端口和前端文件")
+	}
+	// An older server may serve the latest static files but lack the API.
+	res, err := client.Get(url + "api/admin/thresholds")
+	if err != nil {
+		return fmt.Errorf("无法检查系统配置接口。%w", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusNotFound {
+		return errors.New("检测到旧版选股服务，缺少系统配置接口。请在原启动窗口按 Control+C 停止旧服务，再打开 start.command")
+	}
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("系统配置接口返回 %s，请检查原服务日志", res.Status)
+	}
+	var settings struct {
+		Revision string
+		Values   struct {
+			Dislocation struct{ MaxDrawdown *float64 }
+		}
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&settings); err != nil ||
+		settings.Revision == "" || settings.Values.Dislocation.MaxDrawdown == nil {
+		return errors.New("系统配置接口不兼容，请检查原服务版本")
+	}
+	return nil
 }
 
 func printResults(st *store.Store, f *pipeline.Funnel, cfg config.Config) {
